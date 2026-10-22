@@ -271,6 +271,10 @@ export interface SnapshotDeps {
   subagentUsageCacheStats?: () => Record<string, number>;
   sessionPathsCacheStats?: () => Record<string, number>;
   archiverLockStats?: () => Record<string, number>;
+  /** Archive-pass cost counters (docs/ticket-transcript-rearchive-cost.md §4). */
+  archiveStats?: () => Record<string, number>;
+  /** Event-loop delay p99/max over the last completed window. */
+  eventLoopStats?: () => Record<string, number>;
   codemoggerStats?: () => Record<string, number>;
   eventSubscriptionStats?: () => Record<string, number>;
 }
@@ -325,6 +329,12 @@ export function collectSample(deps: SnapshotDeps): MemorySample {
   if (deps.subagentUsageCacheStats) probe(deps.subagentUsageCacheStats, 'subagentUsage', counters);
   if (deps.sessionPathsCacheStats) probe(deps.sessionPathsCacheStats, 'sessionPaths', counters);
   if (deps.archiverLockStats) probe(deps.archiverLockStats, 'archiver', counters);
+  // Cumulative pass/byte/row counters — summarizeGrowth's countersDelta turns
+  // these into per-hour rates — plus recent pass durations and max overlap.
+  if (deps.archiveStats) probe(deps.archiveStats, 'archive', counters);
+  // Synchronous work (e.g. JSON.parse of a 30 MB transcript) shows up here as a
+  // p99/max spike during turns that idle periods don't have.
+  if (deps.eventLoopStats) probe(deps.eventLoopStats, 'eventLoop', counters);
   if (deps.codemoggerStats) probe(deps.codemoggerStats, 'codemogger', counters);
   // Open /api/events streams and the sessions they watch. Should track the
   // number of open windows; a climb means streams outlive their clients.

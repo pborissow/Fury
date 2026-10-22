@@ -11,6 +11,8 @@ import { archiverLockStats } from '@/lib/transcriptArchiver';
 import { codemoggerStats } from '@/lib/codemoggerServer';
 import { eventSubscriptionStats } from '@/lib/eventSubscriptions';
 import { buildManagerReport, collectSample } from '@/lib/memoryReport';
+import { archiveStats } from '@/lib/archiveStats';
+import { eventLoopStats, startEventLoopMonitor } from '@/lib/eventLoopMonitor';
 import { memorySampler, summarizeGrowth } from '@/lib/memorySampler';
 
 export const runtime = 'nodejs';
@@ -40,6 +42,11 @@ export const dynamic = 'force-dynamic';
  *     transcripts) rather than a reference leak.
  *   - growth.countersDelta names which structures actually grew; a counter that
  *     only ever increases is a leak with an address.
+ *   - counters.archive.* (cumulative) => archive passes by outcome, MB read /
+ *     parsed, rows rewritten, UNIQUE failures, maxConcurrentPerSession (> 1
+ *     means two passes overlapped on one session). counters.eventLoop.* =>
+ *     event-loop delay p99/max for the last completed minute.
+ *     See docs/ticket-transcript-rearchive-cost.md §4.
  *   - sessions.*.expiredBufferCount > 0 => buffers past their TTL never
  *     reclaimed, because expiry only runs when something polls that session.
  *
@@ -60,11 +67,14 @@ export async function GET(request: NextRequest) {
     subagentUsageCacheStats,
     sessionPathsCacheStats,
     archiverLockStats,
+    archiveStats,
+    eventLoopStats,
     codemoggerStats,
     eventSubscriptionStats,
   });
 
   // Idempotent: the first request after a (re)start begins sampling.
+  startEventLoopMonitor();
   memorySampler.start(collect);
   if (sp.get('sample') === '1') memorySampler.sampleNow();
 

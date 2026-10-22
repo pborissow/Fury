@@ -13,6 +13,8 @@ import { createClient, type Client } from '@libsql/client';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { mkdirSync } from 'fs';
+import { tmpdir } from 'os';
+import { resolve as resolvePath, relative as relativePath, isAbsolute } from 'path';
 import { readdir, readFile, stat } from 'fs/promises';
 import { furyDbPath } from './furyHome';
 import { isUnchanged, loadScanCache, saveScanCache, type ScanCache } from './scanCache';
@@ -28,15 +30,33 @@ const REMIGRATE_KEY = '__fury_db_remigrate__';
 // (which reuses the globalThis-cached DB client and would NOT re-run initDb) applies
 // it without a full restart — otherwise the reloaded archiver could INSERT/SELECT a
 // column the live schema still lacks. initDb is idempotent, so re-running it is safe.
-const SCHEMA_VERSION = 5; // 3: messages_fts full-text index (Search tab); 4: internal_usage (stealth sessions); 5: internal_usage.label
+const SCHEMA_VERSION = 6; // 3: messages_fts full-text index (Search tab); 4: internal_usage (stealth sessions); 5: internal_usage.label; 6: archive_state (incremental archiving)
 
 // Under vitest, skip the startup scan (which walks the user's REAL ~/.claude and
 // re-archives sessions) so importing the DB in a test has no side effects. Tests
 // that need a DB point FURY_DB_PATH at a scratch file.
 const IN_TEST = !!process.env.VITEST || process.env.NODE_ENV === 'test';
 
+/**
+ * Under test, refuse any database outside the OS temp dir
+ * (docs/ticket-transcript-rearchive-cost.md §7.3). furyHome() prefers
+ * FURY_HOME and furyDbPath() prefers FURY_DB_PATH, so a developer with either
+ * exported in their shell would otherwise run the suite against a REAL archive.
+ * tests/setup/env.ts deletes those variables first; this is the backstop.
+ */
+export function assertTestDbPath(dbFile: string): void {
+  if (!IN_TEST) return;
+  const rel = relativePath(resolvePath(tmpdir()).toLowerCase(), resolvePath(dbFile).toLowerCase());
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(
+      `[DB] Refusing to open ${dbFile} under test: it is not inside ${tmpdir()}. ` +
+      `Unset FURY_HOME / FURY_DB_PATH, or point them at a temp dir.`);
+  }
+}
+
 function getDbPath(): string {
   const dbFile = furyDbPath();
+  assertTestDbPath(dbFile);
   // libSQL won't create missing parent directories, so ensure them here —
   // matters for a fresh install (~/.fury not yet created) and for tests that
   // point homedir at a scratch dir.
@@ -223,6 +243,30 @@ async function initDb(client: Client): Promise<void> {
       note         TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_model_checks_at ON model_checks(checked_at DESC);
+
+    -- Incremental-archiving state, one row per session
+    -- (docs/ticket-transcript-rearchive-cost.md §6.3). Purely additive: older
+    -- builds ignore it, and their full rewrites change sessions.jsonl_hash so
+    -- token no longer matches and the state is treated as invalid. Usable ONLY
+    -- while token = sessions.jsonl_hash (the validity rule, enforced in
+    -- lib/transcriptArchiver.ts). Deleting rows is always safe: the next pass
+    -- does a full rewrite.
+    CREATE TABLE IF NOT EXISTS archive_state (
+      session_id        TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      format_version    INTEGER NOT NULL,
+      parser_version    INTEGER NOT NULL,
+      token             TEXT NOT NULL,
+      archived_bytes    INTEGER NOT NULL,
+      archived_lines    INTEGER NOT NULL,
+      head_hash         TEXT NOT NULL,
+      tail_hash         TEXT NOT NULL,
+      file_mtime_ms     REAL NOT NULL,
+      resume_bytes      INTEGER NOT NULL,
+      resume_line       INTEGER NOT NULL,
+      resume_msg_index  INTEGER NOT NULL,
+      resume_seed       TEXT NOT NULL,
+      updated_at        INTEGER NOT NULL
+    );
   `);
 
   // Migration (v3): full-text index over archived message prose — the Search
@@ -894,7 +938,7 @@ async function backfillSubagentUsage(): Promise<void> {
   const projectsBase = join(homedir(), '.claude', 'projects');
   let slugs: string[];
   try { slugs = await readdir(projectsBase); } catch { return; }
-  const { archiveSessionFromDisk } = await import('./transcriptArchiver');
+  const { archiveSessionFromDisk, invalidateArchive } = await import('./transcriptArchiver');
 
   let backfilled = 0;
   for (const slug of slugs) {
@@ -915,8 +959,10 @@ async function backfillSubagentUsage(): Promise<void> {
       const project = row.rows[0]?.project as string | undefined;
       if (!project) continue;
       try {
-        await db.execute({ sql: 'UPDATE sessions SET jsonl_hash = NULL WHERE session_id = ?', args: [sid] });
-        await archiveSessionFromDisk(sid, project);
+        // Through the archive queue (invalidate, then a disk pass): the NULL
+        // token makes the archive state invalid, so the pass is a full rewrite.
+        await invalidateArchive(sid);
+        await archiveSessionFromDisk(sid, project, undefined, 'backfill');
         backfilled++;
       } catch (err) {
         console.error(`[DB] subagent backfill re-archive failed for ${sid}:`, err);
@@ -926,19 +972,27 @@ async function backfillSubagentUsage(): Promise<void> {
   if (backfilled) console.log(`[DB] subagent usage backfill: re-archived ${backfilled} delegated session(s)`);
 }
 
-async function scanAndArchiveAll(client: Client): Promise<void> {
-  const { archiveTranscript, isCurrentlyArchived, computeHash } = await import('./transcriptArchiver');
+/** Exported for tests only (it is skipped at boot under test). */
+export async function scanAndArchiveAll(client: Client): Promise<void> {
+  const { archiveSessionFromDisk, isCurrentlyArchived } = await import('./transcriptArchiver');
 
   const projectsBase = join(homedir(), '.claude', 'projects');
   const historyMap = await buildHistoryMap();
 
-  // size+mtime → content hash, so an unchanged transcript is skipped WITHOUT
-  // being read (lib/scanCache.ts: 575 MB / ~2.3 s of reads per boot on a large
-  // archive, down to a few ms of stat() calls).
+  // size+mtime → the archive token (sessions.jsonl_hash) last seen for the file
+  // at that size+mtime, so an unchanged transcript is skipped WITHOUT queueing
+  // a pass at all (lib/scanCache.ts). Entries written by older builds hold the
+  // whole-file SHA, which is also what a full rewrite of a newline-terminated
+  // file stores as its token, so they keep matching.
+  //
+  // Everything else goes through archiveSessionFromDisk — the file is canonical
+  // (docs/ticket-transcript-rearchive-cost.md §6.9 (a)): the boot scan no
+  // longer archives its own parsed copy. The disk pass skips an unchanged file
+  // from a stat() (§6.10), appends to a grown one, and full-rewrites otherwise.
   const cache = await loadScanCache();
   /** Rebuilt as we go rather than mutated, so vanished files prune themselves. */
   const nextCache: ScanCache = {};
-  let reads = 0;
+  let passes = 0;
   let cacheHits = 0;
 
   let dirs: string[];
@@ -972,10 +1026,6 @@ async function scanAndArchiveAll(client: Client): Promise<void> {
         const filePath = join(slugDir, file);
         const cacheKey = `${slug}/${file}`;
 
-        // Cheap gate FIRST: when size+mtime are unchanged we already know this
-        // file's hash, so the DB check below needs no file read at all. The DB
-        // remains authoritative — a session whose row was deleted still fails
-        // isCurrentlyArchived and falls through to the full read path.
         let fileStats: { size: number; mtimeMs: number };
         try {
           const st = await stat(filePath);
@@ -984,47 +1034,32 @@ async function scanAndArchiveAll(client: Client): Promise<void> {
           continue; // vanished between readdir and stat
         }
         const cached = cache[cacheKey];
-        if (isUnchanged(cached, fileStats)) {
-          if (await isCurrentlyArchived(sessionId, cached.hash)) {
-            nextCache[cacheKey] = cached;
-            cacheHits++;
-            skipped++;
-            continue;
-          }
-        }
-
-        const content = await readFile(filePath, 'utf-8');
-        reads++;
-        if (!content.trim()) continue;
-
-        const hash = computeHash(content);
-        // Record what we just hashed even if the archive write below fails: the
-        // hash describes the FILE, and the DB check stays the gate on re-archiving.
-        nextCache[cacheKey] = { ...fileStats, hash };
-
-        if (await isCurrentlyArchived(sessionId, hash)) {
+        if (isUnchanged(cached, fileStats) && await isCurrentlyArchived(sessionId, cached.hash)) {
+          nextCache[cacheKey] = cached;
+          cacheHits++;
           skipped++;
           continue;
         }
 
-        const { messages, rawLines, numCompactions, totalOutputTokens, usageEvents, contextTokens } = parseTranscriptJsonl(content);
-        if (messages.length === 0) {
-          skipped++;
-          continue;
-        }
-
-        // Get metadata from history map — skip sessions with no history entry
-        // since we need the real project path (not the slug) for the frontend
+        // Need the real project path (not the slug) for the frontend — skip
+        // sessions with no history entry, as before.
         const info = historyMap.get(sessionId);
         if (!info?.project) {
           skipped++;
           continue;
         }
-        const project = info.project;
-        const display = info.display || messages[0]?.content?.substring(0, 200) || sessionId;
 
-        await archiveTranscript(sessionId, project, display, content, messages, rawLines, true, { numCompactions, totalOutputTokens, usageEvents, contextTokens });
+        await archiveSessionFromDisk(sessionId, info.project, info.display || undefined, 'boot');
+        passes++;
         archived++;
+
+        // Remember the token the archive now holds for this size+mtime.
+        const row = await client.execute({
+          sql: 'SELECT jsonl_hash FROM sessions WHERE session_id = ?',
+          args: [sessionId],
+        });
+        const token = row.rows[0]?.jsonl_hash;
+        if (typeof token === 'string' && token) nextCache[cacheKey] = { ...fileStats, hash: token };
       } catch (err) {
         errors++;
         console.error(`[DB] Failed to archive ${sessionId}:`, err);
@@ -1035,8 +1070,8 @@ async function scanAndArchiveAll(client: Client): Promise<void> {
   await saveScanCache(nextCache);
 
   console.log(
-    `[DB] Startup scan complete: ${archived} archived, ${skipped} already current` +
-    ` (${cacheHits} skipped unread, ${reads} files read)` +
+    `[DB] Startup scan complete: ${archived} checked by an archive pass, ${skipped} skipped` +
+    ` (${cacheHits} unchanged per the scan cache, ${passes} passes)` +
     (errors > 0 ? `, ${errors} errors` : '')
   );
 }

@@ -10,6 +10,8 @@ import { archiverLockStats } from './transcriptArchiver';
 import { codemoggerStats } from './codemoggerServer';
 import { eventSubscriptionStats } from './eventSubscriptions';
 import { collectSample } from './memoryReport';
+import { archiveStats } from './archiveStats';
+import { eventLoopStats, startEventLoopMonitor } from './eventLoopMonitor';
 import { memorySampler } from './memorySampler';
 
 /**
@@ -29,6 +31,7 @@ import { memorySampler } from './memorySampler';
  * HMR re-import or a stray call can't stack a second interval.
  */
 export function startMemorySampling(): void {
+  startEventLoopMonitor();
   memorySampler.start(() => collectSample({
     sdkSessionManager,
     sessionManager,
@@ -39,6 +42,8 @@ export function startMemorySampling(): void {
     subagentUsageCacheStats,
     sessionPathsCacheStats,
     archiverLockStats,
+    archiveStats,
+    eventLoopStats,
     codemoggerStats,
     eventSubscriptionStats,
   }));

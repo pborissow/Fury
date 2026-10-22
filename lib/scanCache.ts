@@ -14,13 +14,16 @@
  * around 200 MB on its own, and the jump still happened on a boot where this scan
  * finished in five seconds.
  *
- * The cache keys a transcript's `size` + `mtimeMs` to the content hash we last
- * computed for it. When both still match, the hash is reused and the file is
- * never opened; the authoritative DB check (`isCurrentlyArchived`) still runs on
- * that hash, so a session whose archive row was deleted is still re-archived.
- * Anything that looks different — size, mtime, a missing or corrupt cache — falls
- * through to the original read-and-hash path. The cache is therefore a pure
- * optimization: losing it costs one slow boot, never correctness.
+ * The cache keys a transcript's `size` + `mtimeMs` to the archive token
+ * (sessions.jsonl_hash) the archive held for the file at that size+mtime. When
+ * both still match and the DB still holds that token (`isCurrentlyArchived`),
+ * the session is skipped without even queueing an archive pass. Anything else
+ * goes through archiveSessionFromDisk, which itself skips an unchanged file
+ * from a stat() once it has archive_state (docs/ticket-transcript-rearchive-cost.md
+ * §6.10). Entries written before incremental archiving hold the whole-file SHA,
+ * which is also the token a full rewrite of a newline-terminated file stores,
+ * so they keep matching. The cache is a pure optimization: losing it costs one
+ * slower boot, never correctness.
  */
 
 import { mkdir, readFile, writeFile } from 'fs/promises';
@@ -32,7 +35,7 @@ export interface ScanCacheEntry {
   size: number;
   /** mtime in ms at the time `hash` was computed. */
   mtimeMs: number;
-  /** computeHash() of the file's full contents. */
+  /** The archive token (sessions.jsonl_hash) at this size+mtime. */
   hash: string;
 }
 

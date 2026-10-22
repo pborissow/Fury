@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { parseTranscriptJsonl, type TranscriptMessage } from '@/lib/transcriptParser';
-import { archiveTranscript, loadTranscript } from '@/lib/transcriptArchiver';
+import { archiveSessionFromDisk, loadTranscript } from '@/lib/transcriptArchiver';
 import { sessionJsonlPath } from '@/lib/sessionPaths';
 import { sessionManager } from '@/lib/sessionManager';
 import { sdkSessionManager } from '@/lib/sdkSessionManager';
@@ -128,7 +128,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Parse the JSONL using shared parser
-    const { messages, rawLines, rawEntries, planSlug, planInsertAfter, numCompactions, pendingAskUserQuestion, currentModel, totalOutputTokens, usageEvents, contextTokens } = parseTranscriptJsonl(content);
+    const { messages, planSlug, planInsertAfter, numCompactions, pendingAskUserQuestion, currentModel } = parseTranscriptJsonl(content);
 
     // If the session wrote a plan file, inject it at the right position
     if (planSlug && planInsertAfter != null) {
@@ -180,9 +180,14 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Archive to SQLite (fire-and-forget — never blocks the response)
+    // Archive to SQLite (fire-and-forget — never blocks the response). From the
+    // FILE, not from this response's copy: the file is canonical
+    // (docs/ticket-transcript-rearchive-cost.md §6.9 (a)). This copy carries the
+    // plan-mode bubble spliced in above, which file-reading passes don't
+    // produce, and mixing the two would shift every later turn_index. The disk
+    // pass is a stat() when nothing changed, or an append when the file grew.
     const display = historyPrompts[0]?.content || messages.find(m => m.role === 'user')?.content || sanitizedSessionId;
-    archiveTranscript(sanitizedSessionId, project, display.substring(0, 200), content, messages, rawLines, undefined, { numCompactions, totalOutputTokens, usageEvents, contextTokens })
+    archiveSessionFromDisk(sanitizedSessionId, project, display.substring(0, 200), 'route')
       .catch(err => console.error('[Transcript API] Archive error:', err));
 
     // For a LIVE (managed) session, report the model its next turn will use, not

@@ -176,6 +176,45 @@ function countImages(entry: any): number {
   return n;
 }
 
+/** Cheap pre-check: can this raw line contain an inline image block at all? */
+export function lineMayHaveImage(line: string): boolean {
+  return line.includes('"type":"image"') || line.includes('"type": "image"');
+}
+
+/**
+ * The archive's "no base64 in DB" scrub, applied LINE BY LINE
+ * (docs/ticket-transcript-rearchive-cost.md §6.8).
+ *
+ * Equivalent to `scrubImages(lines.join('\n'), { keepRecentTurns: 0, ... })` for
+ * every image-bearing line: with keepRecentTurns 0 every turn — including the
+ * pre-first-turn index −1 — is below the cutoff, so turn counting never matters
+ * and each line can be scrubbed on its own. That is what lets the incremental
+ * archive scrub only the lines it appends and still match a full rewrite.
+ *
+ * Lines without an image marker are returned verbatim (byte for byte, unlike
+ * scrubImages, which also strips a CRLF '\r' from every line once any image is
+ * present). An unparseable line is returned verbatim. Never throws per line: a
+ * scrub failure stores that line unscrubbed, as the archiver always has.
+ */
+export function scrubLinesForArchive(
+  lines: string[],
+  opts: { persist: boolean; sessionId?: string },
+): string[] {
+  const persist = opts.persist && !!opts.sessionId;
+  return lines.map(line => {
+    if (!lineMayHaveImage(line)) return line;
+    let entry: any;
+    try { entry = JSON.parse(line); } catch { return line; }
+    try {
+      scrubEntry(entry, opts.sessionId, persist);
+      return JSON.stringify(entry);
+    } catch (err) {
+      console.error('[scrubLinesForArchive] scrub failed; storing line verbatim:', err);
+      return line;
+    }
+  });
+}
+
 /**
  * Scrub base64 images from raw JSONL content.
  *

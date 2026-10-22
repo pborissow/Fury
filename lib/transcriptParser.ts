@@ -268,12 +268,75 @@ export function isRealUserTurnEntry(entry: any): boolean {
 }
 
 /**
+ * Bump whenever a change to this parser alters anything the archive stores
+ * (messages, raw line selection, usage events, numCompactions,
+ * totalOutputTokens, contextTokens). Archive state written by an older parser
+ * version is then invalid and the next pass does a full rewrite.
+ * docs/ticket-transcript-rearchive-cost.md §6.3.
+ */
+export const PARSER_VERSION = 1;
+
+/**
+ * Aggregates carried across a resume point (§6.2): the values as of just
+ * BEFORE the resume line, so a parse that starts there continues the totals
+ * instead of restarting them.
+ */
+export interface ParseSeed {
+  numCompactions: number;
+  /** Sum of per-message-id output tokens before the resume line. */
+  outputTokensSum: number;
+  /** Prompt size of the last main-thread call before the resume line. */
+  contextTokens: number;
+}
+
+export const EMPTY_SEED: ParseSeed = Object.freeze({ numCompactions: 0, outputTokensSum: 0, contextTokens: 0 });
+
+/**
+ * A point a later parse can restart from and produce exactly what a parse of
+ * the whole input would have produced from there on.
+ *
+ * It is a line the parser treats as a turn start (a real user prompt, not a
+ * compaction summary) at which, once any pending assistant message has been
+ * flushed, no output-affecting state carries forward: no assistant text is
+ * pending and no AskUserQuestion awaits its tool_result. Everything the parser
+ * emits after it depends only on the lines from it onward plus `seed`.
+ *
+ * The rule lives HERE, in the one parser both the full and the incremental
+ * archive paths call (§6.2) — never re-implement it elsewhere.
+ */
+export interface ResumePoint {
+  /** Absolute index (in non-empty lines) of the resume line. */
+  lineIndex: number;
+  /** Absolute message index at that point: messages before it are final. */
+  msgIndex: number;
+  /** Aggregates as of just before the resume line. */
+  seed: ParseSeed;
+}
+
+export interface ParseOptions {
+  /** Aggregates to continue from (a previous ResumePoint's seed). */
+  seed?: ParseSeed;
+  /** Absolute index of `lines[0]` among the transcript's non-empty lines. */
+  firstLineIndex?: number;
+  /** Absolute message index the first emitted message will have. */
+  firstMsgIndex?: number;
+}
+
+/**
  * Parse raw JSONL transcript content into displayable messages.
  *
  * Returns both the parsed messages and the raw non-empty lines (for
  * full-fidelity archival and incomplete-response detection).
+ *
+ * Thin wrapper over {@link parseTranscript}: the full parse is the resumable
+ * parse with an empty seed, so the archive's full and incremental paths are
+ * the same code.
  */
-export function parseTranscriptJsonl(content: string): {
+export function parseTranscriptJsonl(content: string): ParsedTranscript {
+  return parseTranscript(content.split('\n').filter(line => line.trim()));
+}
+
+export interface ParsedTranscript {
   messages: TranscriptMessage[];
   rawLines: string[];
   rawEntries: any[];
@@ -310,22 +373,51 @@ export function parseTranscriptJsonl(content: string): {
    *  excluded: they run in their own throwaway context and never occupy the
    *  main thread's window. 0 when no real assistant call was made. */
   contextTokens: number;
-} {
+  /** The LAST resume point in the input (§6.2). Defaults to the start of the
+   *  input with the input seed, which is always a valid restart point. */
+  resumePoint: ResumePoint;
+}
+
+/**
+ * The resumable parser (docs/ticket-transcript-rearchive-cost.md §6.2).
+ *
+ * `lines` are non-empty JSONL lines. With no options this is a full parse.
+ * With a `seed` / `firstLineIndex` / `firstMsgIndex` taken from a previous
+ * parse's {@link ResumePoint}, it parses only the lines from that point on and
+ * returns exactly the tail a full parse would: the messages from
+ * `firstMsgIndex` on, the aggregates as session totals (seed + this range),
+ * and the usage events of this range.
+ *
+ * Assumption (asserted by the archiver in shadow/verify mode): no assistant
+ * message id appears on both sides of a resume point. A resume point is a real
+ * user prompt after the previous turn's tool results, so streaming repeats of
+ * one message never straddle it.
+ */
+export function parseTranscript(lines: string[], opts?: ParseOptions): ParsedTranscript {
+  const seed = opts?.seed ?? EMPTY_SEED;
+  const firstLineIndex = opts?.firstLineIndex ?? 0;
+  const firstMsgIndex = opts?.firstMsgIndex ?? 0;
   const messages: TranscriptMessage[] = [];
   const rawEntries: any[] = [];
-  const rawLines = content.split('\n').filter(line => line.trim());
+  const rawLines = lines;
 
   let pendingAssistant: TranscriptMessage | null = null;
   let planSlug: string | null = null;
   let planWriteTimestamp: string | null = null;
-  let numCompactions = 0;
+  let numCompactions = seed.numCompactions;
   // Prompt size of the most recent main-thread assistant call. See the
-  // contextTokens field doc on the return type.
-  let contextTokens = 0;
+  // contextTokens field doc on the return type. Seeded so a range with no
+  // main-thread call keeps the session's current value (§6.6).
+  let contextTokens = seed.contextTokens;
   // Output tokens per unique assistant message id. Streaming writes the same
   // API message's cumulative usage on multiple JSONL lines, so we key by id
   // (last value wins = the final usage for that message) and sum at the end.
   const outputTokensByMsgId = new Map<string, number>();
+  // Running total of outputTokensByMsgId's values, so a resume point can
+  // snapshot it without re-summing the map.
+  let outputTokensRunning = 0;
+  // Default resume point: the start of this input, with the input seed.
+  let resumePoint: ResumePoint = { lineIndex: firstLineIndex, msgIndex: firstMsgIndex, seed: { ...seed } };
   // Full usage breakdown per unique assistant message id (last value wins),
   // for the Stats tab. Kept separate from outputTokensByMsgId so the existing
   // token-counter behavior is unchanged.
@@ -364,7 +456,20 @@ export function parseTranscriptJsonl(content: string): {
   // timestamp for the rendered question messages).
   const askQuestionToolUses = new Map<string, { questions: unknown; timestamp: string }>();
 
-  for (const line of rawLines) {
+  // Record line i as the resume point. Called only from the two turn-start
+  // branches below, AFTER the pending-assistant flush, so `messages.length` is
+  // final for everything before the line.
+  const markResume = (i: number) => {
+    if (pendingAssistant !== null || askQuestionToolUses.size !== 0) return;
+    resumePoint = {
+      lineIndex: firstLineIndex + i,
+      msgIndex: firstMsgIndex + messages.length,
+      seed: { numCompactions, outputTokensSum: seed.outputTokensSum + outputTokensRunning, contextTokens },
+    };
+  };
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const line = rawLines[lineIdx];
     try {
       const entry = JSON.parse(line);
       rawEntries.push(entry);
@@ -439,6 +544,9 @@ export function parseTranscriptJsonl(content: string): {
             continue;
           }
 
+          // A real user prompt: a turn start, so a candidate resume point.
+          markResume(lineIdx);
+
           // A real user prompt resolves any pending AskUserQuestion.
           pendingAskUserQuestion = null;
 
@@ -452,6 +560,11 @@ export function parseTranscriptJsonl(content: string): {
           // the previous turn.
           resetTurnTools();
         } else if (Array.isArray(msg.content)) {
+          // Turn-start check BEFORE the tool_result loop below mutates
+          // askQuestionToolUses: with the map empty that loop is a no-op, so
+          // re-parsing from this line reproduces it exactly.
+          if (isRealUserTurnEntry(entry)) markResume(lineIdx);
+
           // Recover the user's AskUserQuestion answer from its tool_result. The
           // pending assistant (the question preamble) has already been flushed
           // above, so pushing here keeps chronological order. Marked askAnswer so
@@ -532,7 +645,10 @@ export function parseTranscriptJsonl(content: string): {
         // toward the session's billed output.
         if (typeof msg?.usage?.output_tokens === 'number') {
           const id = msg.id || entry.uuid;
-          if (id) outputTokensByMsgId.set(id, msg.usage.output_tokens);
+          if (id) {
+            outputTokensRunning += msg.usage.output_tokens - (outputTokensByMsgId.get(id) ?? 0);
+            outputTokensByMsgId.set(id, msg.usage.output_tokens);
+          }
         }
         // Capture the full usage breakdown for the Stats tab. Skip synthetic
         // CLI-injected messages (not billed API calls). Keyed by the API message
@@ -679,10 +795,10 @@ export function parseTranscriptJsonl(content: string): {
     }
   }
 
-  let totalOutputTokens = 0;
+  let totalOutputTokens = seed.outputTokensSum;
   for (const v of outputTokensByMsgId.values()) totalOutputTokens += v;
 
   const usageEvents = Array.from(usageByMsgId.values());
 
-  return { messages, rawLines, rawEntries, planSlug, planInsertAfter, numCompactions, pendingAskUserQuestion, currentModel, totalOutputTokens, usageEvents, contextTokens };
+  return { messages, rawLines, rawEntries, planSlug, planInsertAfter, numCompactions, pendingAskUserQuestion, currentModel, totalOutputTokens, usageEvents, contextTokens, resumePoint };
 }
