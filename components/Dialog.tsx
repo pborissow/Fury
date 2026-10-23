@@ -375,6 +375,9 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   onConfirm: () => void;
   onCancel?: () => void;
+  /** Override the default 420×220 footprint for longer messages. */
+  width?: number;
+  height?: number;
 }
 
 export function ConfirmDialog({
@@ -387,6 +390,8 @@ export function ConfirmDialog({
   cancelLabel = 'Cancel',
   onConfirm,
   onCancel,
+  width = 420,
+  height = 220,
 }: ConfirmDialogProps) {
   const handleCancel = onCancel || (() => onOpenChange(false));
   return (
@@ -394,8 +399,8 @@ export function ConfirmDialog({
       open={open}
       onOpenChange={onOpenChange}
       title={title}
-      defaultWidth={420}
-      defaultHeight={220}
+      defaultWidth={width}
+      defaultHeight={height}
       minWidth={320}
       minHeight={180}
       resizable={false}

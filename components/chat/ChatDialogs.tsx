@@ -28,7 +28,13 @@ export interface TakeoverRequest {
 }
 
 export interface ChatDialogsProps {
-  modelPicker: { open: boolean; onOpenChange: (open: boolean) => void; sessionId: string | null; activeModel: string | null };
+  modelPicker: {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    sessionId: string | null;
+    activeModel: string | null;
+    onSwitched?: (model: string) => void;
+  };
   limit: {
     info: LimitReachedInfo | null;
     error: string | null;
@@ -85,6 +91,7 @@ export default function ChatDialogs({
         onOpenChange={modelPicker.onOpenChange}
         sessionId={modelPicker.sessionId}
         activeModel={modelPicker.activeModel}
+        onSwitched={modelPicker.onSwitched}
       />
       <LimitReachedDialog
         open={!!limit.info}

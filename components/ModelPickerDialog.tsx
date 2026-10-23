@@ -13,6 +13,10 @@ interface ModelPickerDialogProps {
   /** The model actually serving turns right now (from the session:model event).
    *  Ground truth for the "active" badge. Reported as a bare wire id. */
   activeModel: string | null;
+  /** Called with the selected wire id after a successful switch, so the editor's
+   *  model label updates immediately. Without it the label waits for the next
+   *  turn's `session:model` event and keeps naming the old model in the meantime. */
+  onSwitched?: (model: string) => void;
 }
 
 /**
@@ -27,6 +31,7 @@ export default function ModelPickerDialog({
   onOpenChange,
   sessionId,
   activeModel,
+  onSwitched,
 }: ModelPickerDialogProps) {
   const catalog = useModelCatalog({ open, sessionId, activeModel });
   const { selection, contextTokens, unchanged, loading } = catalog;
@@ -61,13 +66,17 @@ export default function ModelPickerDialog({
       });
       const data = await res.json();
       if (!res.ok || data.error) { setError(data.error || 'Failed to switch model'); return; }
+      // Reflect the switch in the label now. selection.id is the resolved wire id
+      // even for the default choice (which POSTs null), so the label is right in
+      // both cases; the next turn's session:model event confirms it.
+      if (selection.id) onSwitched?.(selection.id);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to switch model');
     } finally {
       setApplying(false);
     }
-  }, [sessionId, selection.id, selection.isDefault, onOpenChange]);
+  }, [sessionId, selection.id, selection.isDefault, onOpenChange, onSwitched]);
 
   return (
     <>
@@ -111,6 +120,9 @@ export default function ModelPickerDialog({
         title={`Switch to ${targetName}?`}
         confirmLabel="Switch"
         confirmVariant={overflows ? 'destructive' : 'default'}
+        // The default 420×220 forces this multi-paragraph warning to scroll.
+        width={500}
+        height={overflows ? 380 : 300}
         onCancel={() => setConfirming(false)}
         onConfirm={handleApply}
         message={

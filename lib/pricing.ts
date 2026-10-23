@@ -116,6 +116,11 @@ export const PRICING: Record<string, RatePeriod[]> = {
   // So this git-versioned constant stays the reviewed source of truth; if an account
   // is billed at intro, a human reconciles a dated override into this list. Do not
   // re-flag without confirming the account's actual billed rate.
+  //
+  // Sonnet 5.5 = $2/$10 with cache reads at the non-standard 0.05x ($0.10/MTok),
+  // like Opus 5.5. Seeded here so it's priced on a fresh pull; the poller also
+  // tracks it from the pricing page now (see parsePricingMarkdown).
+  'claude-sonnet-5-5': [period('', 2, 10, 0.05)],
   'claude-sonnet-5': [period('', 3, 15)],
   'claude-sonnet-4-6': [period('', 3, 15)],
   'claude-sonnet-4-5': [period('', 3, 15)],
@@ -152,6 +157,7 @@ export const CONTEXT_WINDOWS: Record<string, number> = {
   'claude-opus-4-8': 1_000_000,
   'claude-opus-4-7': 1_000_000,
   'claude-opus-4-6': 1_000_000,
+  'claude-sonnet-5-5': 1_000_000,
   'claude-sonnet-5': 1_000_000,
   'claude-sonnet-4-6': 1_000_000,
   // The odd one out — every current non-Haiku model is 1M.

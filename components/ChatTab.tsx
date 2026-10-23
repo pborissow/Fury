@@ -470,7 +470,10 @@ export default function ChatTab({
         />
       )}
       <ChatDialogs
-        modelPicker={{ open: modelPickerOpen, onOpenChange: setModelPickerOpen, sessionId: viewingTranscriptId, activeModel: currentModel }}
+        modelPicker={{
+          open: modelPickerOpen, onOpenChange: setModelPickerOpen, sessionId: viewingTranscriptId,
+          activeModel: currentModel, onSwitched: setCurrentModel,
+        }}
         limit={limits.dialog}
         intermediary={{ messages: intermediaryMessages, onClose: () => setIntermediaryMessages([]) }}
         envelope={{ messages: envelopeModalOpen ? envelopeHidden : [], onClose: () => setEnvelopeModalFor(null) }}

@@ -74,6 +74,16 @@ describe('current-gen models are priced (no more "—" in the Stats table)', () 
     });
   });
 
+  it('prices Sonnet 5.5 with the NON-standard 0.05x cache read ($0.10, not $0.20)', () => {
+    // The ticket model — was $0 because it was absent from PRICING.
+    expect(latestRate('claude-sonnet-5-5')).toMatchObject({
+      input: 2, output: 10, cacheWrite5m: 2.5, cacheWrite1h: 4, cacheRead: 0.1,
+    });
+    expect(costForUsage('claude-sonnet-5-5', {
+      input: 0, output: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 1_000_000,
+    })).toMatchObject({ cost: 0.1, priced: true });
+  });
+
   it('normalizes dated snapshots of the new models onto their PRICING key', () => {
     expect(normalizeModelId('claude-opus-5-20251201')).toBe('claude-opus-5');
     expect(latestRate('claude-fable-5-1-20260115')).toMatchObject({ input: 10, output: 50 });

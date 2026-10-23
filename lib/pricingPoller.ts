@@ -24,7 +24,7 @@
 import type { Client } from '@libsql/client';
 import { getDb } from './db';
 import { settingsPersistence } from './settingsPersistence';
-import { PRICING, PRICING_AS_OF, setPricingOverrides, latestRate, type ModelRates, type RatePeriod } from './pricing';
+import { PRICING_AS_OF, setPricingOverrides, latestRate, normalizeModelId, type ModelRates, type RatePeriod } from './pricing';
 
 const PRICING_URL = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const TZ = 'America/New_York';
@@ -60,7 +60,24 @@ function modelNameToId(name: string): string | null {
     .toLowerCase();
   const m = n.match(/claude\s+(fable|mythos|opus|sonnet|haiku)\s+(\d+(?:\.\d+)?)/);
   if (!m) return null;
-  return `claude-${m[1]}-${m[2].replace('.', '-')}`;
+  const id = `claude-${m[1]}-${m[2].replace('.', '-')}`;
+  // Legacy 3.x ids are written family-LAST in PRICING / normalizeModelId
+  // ('claude-3-5-haiku', not 'claude-haiku-3-5'). Remap so a retired 3.x row on
+  // the page lands on the SAME canonical key the rest of the app uses — without
+  // this, now that the poller adds unknown ids, it would insert a dead duplicate
+  // override under the family-first spelling. Modern ids (4.x+) are unaffected.
+  const legacy: Record<string, string> = {
+    // 3.x: family-last in the app's key space.
+    'claude-opus-3': 'claude-3-opus',
+    'claude-sonnet-3-5': 'claude-3-5-sonnet',
+    'claude-haiku-3-5': 'claude-3-5-haiku',
+    'claude-haiku-3': 'claude-3-haiku',
+    // The ".0" generation: the page prints "Claude Opus 4" / "Claude Sonnet 4"
+    // but PRICING keys them -4-0, so map onto those.
+    'claude-opus-4': 'claude-opus-4-0',
+    'claude-sonnet-4': 'claude-sonnet-4-0',
+  };
+  return legacy[id] ?? id;
 }
 
 const r3 = (n: number) => Math.round(n * 1000) / 1000;
@@ -71,9 +88,10 @@ function sameRates(a: ModelRates, b: ModelRates): boolean {
 }
 
 /**
- * Parse the "Model pricing" table. Only rows that map to a model we already
- * track (a PRICING key) are kept. If two rows map to the same id with different
- * rates (e.g. Sonnet 5's intro vs standard rows), that id is flagged ambiguous
+ * Parse the "Model pricing" table. Every row whose first cell is a recognized
+ * Claude model name is kept (known or brand-new — see the gate in the loop). If
+ * two rows map to the same id with different rates — e.g. Haiku 5.5's per-prompt-
+ * size tiers, or a model's intro-vs-standard rows — that id is flagged ambiguous
  * and skipped rather than guessed.
  */
 export function parsePricingMarkdown(md: string): { rates: Map<string, ModelRates>; ambiguous: string[] } {
@@ -94,7 +112,15 @@ export function parsePricingMarkdown(md: string): { rates: Map<string, ModelRate
     const cols = trimmed.split('|').slice(1, -1).map(c => c.trim());
     if (cols.length < 6) continue;
     const id = modelNameToId(cols[0]);
-    if (!id || !(id in PRICING)) continue; // only models we track
+    // Accept any id the name regex produces — NOT just ids already in PRICING.
+    // Gating on `id in PRICING` meant the poller could only ever re-price a
+    // known model, never introduce a new one, so a freshly-released model (e.g.
+    // claude-sonnet-5-5) stayed unpriced until someone hand-edited the constant.
+    // modelNameToId already restricts id to claude-(fable|mythos|opus|sonnet|
+    // haiku)-N[-N]; a genuinely new id flows through latestRate(id)===null below
+    // and is inserted into pricing_overrides, which getPricingTable/periodsFor
+    // already union with the constant.
+    if (!id) continue;
     const nums = [cols[1], cols[2], cols[3], cols[4], cols[5]].map(parseUsd);
     if (nums.some(v => v == null)) continue;
     const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = nums as number[];
@@ -156,6 +182,22 @@ export async function pricingAsOfDay(dbArg?: Client): Promise<string> {
   }
 }
 
+/**
+ * Distinct models that appear in usage_events but have no rate (after the
+ * constant + loaded overrides) — i.e. in use yet costing $0 in Stats. Returns
+ * normalized ids, sorted. Call AFTER loadPricingOverrides so a just-added rate
+ * is reflected. Best-effort — the caller swallows errors.
+ */
+async function listUnpricedModelsInUse(db: Client): Promise<string[]> {
+  const rows = await db.execute('SELECT DISTINCT model FROM usage_events WHERE model IS NOT NULL');
+  const unpriced = new Set<string>();
+  for (const row of rows.rows) {
+    const raw = String(row.model ?? '');
+    if (raw && !latestRate(raw)) unpriced.add(normalizeModelId(raw)); // latestRate normalizes internally
+  }
+  return [...unpriced].sort();
+}
+
 // ---- the check ----
 
 export interface CheckResult { status: 'ok' | 'failed'; models: number; changes: number; note: string }
@@ -193,7 +235,8 @@ export async function runPricingCheck(trigger: string): Promise<CheckResult> {
     await loadPricingOverrides(db).catch(() => { /* fall back to whatever's loaded */ });
 
     const today = etDay(Date.now());
-    const applied: string[] = [];
+    const added: string[] = [];   // no prior rate at all — a newly-tracked model
+    const changed: string[] = []; // had a rate, the page differs
     for (const [id, r] of rates) {
       const cur = latestRate(id);
       if (cur && sameRates(cur, r)) continue; // unchanged
@@ -203,13 +246,23 @@ export async function runPricingCheck(trigger: string): Promise<CheckResult> {
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [id, today, r.input, r.output, r.cacheWrite5m, r.cacheWrite1h, r.cacheRead, Date.now(), 'pricing-poller'],
       });
-      applied.push(`${id} $${r.input}/$${r.output}`);
+      (cur ? changed : added).push(`${id} $${r.input}/$${r.output}`);
     }
-    changes = applied.length;
+    changes = added.length + changed.length;
     if (changes > 0) await loadPricingOverrides(db);
+
+    // Models with usage but STILL no rate after this poll — a model absent from
+    // the page, or an ambiguous (tiered) one we skip. Surfacing them keeps a
+    // check from reading as "all current" while in-use models are unpriced, which
+    // is exactly what masked claude-sonnet-5-5 going unpriced. Best-effort.
+    const unpricedInUse = await listUnpricedModelsInUse(db).catch(() => [] as string[]);
+
     note = [
-      applied.length ? `applied: ${applied.join('; ')}` : 'no changes',
+      added.length ? `added: ${added.join('; ')}` : '',
+      changed.length ? `changed: ${changed.join('; ')}` : '',
+      !added.length && !changed.length ? 'no changes' : '',
       ambiguous.length ? `ambiguous(skipped): ${ambiguous.join(',')}` : '',
+      unpricedInUse.length ? `unpriced-in-use: ${unpricedInUse.join(',')}` : '',
     ].filter(Boolean).join(' · ');
   } catch (e: any) {
     status = 'failed';

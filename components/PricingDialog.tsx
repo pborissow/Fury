@@ -79,12 +79,19 @@ export default function PricingDialog({
       const res = await fetch('/api/pricing', { method: 'POST' });
       const result = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(result?.error || `HTTP ${res.status}`);
-      setCheckNote(
+      // Surface models that are in use but still have no price — otherwise a
+      // "rates are up to date" message hides them (they show as $0 in Stats).
+      const unpriced = /unpriced-in-use:\s*([^·]+)/.exec(result.note ?? '')?.[1]?.trim();
+      const base =
         result.status === 'ok'
           ? result.changes > 0
             ? `Updated ${result.changes} rate${result.changes === 1 ? '' : 's'} from Anthropic's pricing page.`
             : 'Checked — rates are already up to date.'
-          : `Check failed: ${result.note || 'could not read the pricing page'}`,
+          : `Check failed: ${result.note || 'could not read the pricing page'}`;
+      setCheckNote(
+        unpriced
+          ? `${base} In use with no price (shown as $0 in Stats): ${unpriced}.`
+          : base,
       );
       await fetch('/api/pricing/table')
         .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
