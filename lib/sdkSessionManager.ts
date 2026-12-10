@@ -20,6 +20,7 @@ import { codemoggerSdkServer } from './codemoggerServer';
 import { isCodeSearchEnabled, codeSearchDbPath, stripStdioCodemogger } from './codeSearchConfig';
 import { log } from './logger';
 import { detectUsageLimit } from './providerSwitch';
+import { isCliTooOldForModel } from './cliModelSupport';
 import { findSessionJsonlDir } from './sessionPaths';
 import { restoreJsonlFromArchive } from './transcriptArchiver';
 import { scrubSessionFile } from './imageScrubber';
@@ -227,6 +228,12 @@ interface SdkSession {
   // (a deliberate "clear to Default" leaves model undefined, which is exactly
   // what an un-guarded hydrate would helpfully overwrite with the stale value).
   modelHydrated?: boolean;
+  // A model the user picked that THIS process's bundled CLI refused as too new
+  // ("Claude Code X does not support this model; version Y or newer is
+  // required"). s.model stays on what is actually serving, but the pick is what
+  // gets persisted, so the next process (after an SDK upgrade + restart)
+  // hydrates it and retries. Cleared by any later deliberate setModel.
+  deferredModel?: string;
   // Dedup for session:model emission (mirrors emitModelIfNew in the CLI
   // manager). The SDK reports the model on system.init AND on every assistant
   // message; without this we'd re-emit the same value on every turn.
@@ -802,6 +809,7 @@ class SdkSessionManager {
     const s = this.getOrCreate(sessionId);
     const prev = s.model;
     s.model = model;
+    s.deferredModel = undefined; // a fresh deliberate choice supersedes any deferred one
     // A deliberate choice outranks whatever is on disk — mark hydrated so an
     // in-flight ensureModelHydrated can't overwrite it (notably when clearing to
     // Default, which leaves model undefined and would otherwise look unhydrated).
@@ -827,7 +835,15 @@ class SdkSessionManager {
       await s.q.setModel(model);
     } catch (err) {
       s.model = prev;
-      void persistSessionModel(sessionId, prev); // keep disk in step with the rollback
+      if (model && isCliTooOldForModel(err)) {
+        // Not a bad id — the bundled CLI is just older than the model. Keep the
+        // user's pick on disk so a restart after upgrading the SDK retries it,
+        // instead of silently settling on the previous model / CLI default.
+        s.deferredModel = model;
+        void persistSessionModel(sessionId, model);
+      } else {
+        void persistSessionModel(sessionId, prev); // keep disk in step with the rollback
+      }
       throw err;
     }
 
@@ -1175,6 +1191,7 @@ class SdkSessionManager {
     // Drop the Anthropic pin, in memory and on disk, so neither this turn nor a
     // later restart replays it into the new provider.
     s.model = undefined;
+    s.deferredModel = undefined;
     s.modelHydrated = true; // don't let ensureModelHydrated re-read the old override
     s.lastEmittedModel = null;
     void persistSessionModel(sessionId, undefined);
@@ -2859,7 +2876,9 @@ class SdkSessionManager {
         // Deliberately OUTSIDE the modelUsage block — whether the row exists yet
         // has nothing to do with whether this result carried usage.
         if (s.modelHydrated) {
-          void persistSessionModel(s.sessionId, s.model);
+          // Prefer a deferred pick so this re-persist can't overwrite it with
+          // the fallback model that's serving in the meantime.
+          void persistSessionModel(s.sessionId, s.deferredModel ?? s.model);
         }
         this.emitUsage(s);
         if (anyMsg.subtype === 'success') {

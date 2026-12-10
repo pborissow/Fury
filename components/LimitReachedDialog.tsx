@@ -68,7 +68,10 @@ export default function LimitReachedDialog({
   const selectedEffectiveNorm = selection.isDefault ? (defaultNorm ?? '') : norm(selection.id);
   const sameAsLimited = !!limitedNorm && selectedEffectiveNorm === limitedNorm;
 
-  const applyModel = selection.isDefault || !selection.id ? null : selection.id;
+  // Pin the exact pick even when it is the default-resolved version: null would
+  // let a resumed session keep its transcript's (limited) model. See
+  // ModelPickerDialog.
+  const applyModel = selection.id || null;
 
   const handleSwitch = useCallback(async () => {
     if (sameAsLimited) return;

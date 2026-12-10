@@ -59,16 +59,18 @@ export default function ModelPickerDialog({
       const res = await fetch('/api/claude-sdk/model', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        // The default-resolved version means "follow the default" (clear the
-        // override); anything else pins that exact version. An EMPTY selection (no
-        // catalog) also means "follow the default", not a literal empty-string pin (P12).
-        body: JSON.stringify({ sessionId, model: selection.isDefault || !selection.id ? null : selection.id }),
+        // Always pin the exact version picked, EVEN when it equals the CLI default.
+        // Sending null ("follow the default") is not equivalent on a resumed
+        // session: with no explicit model the CLI keeps the model the transcript
+        // was last on, so picking the default-resolved version (e.g. Opus 5.5) on
+        // a session that last ran Opus 4.8 silently stayed on 4.8. Only an EMPTY
+        // selection (no catalog) sends null, never a literal empty-string pin (P12).
+        body: JSON.stringify({ sessionId, model: selection.id || null }),
       });
       const data = await res.json();
       if (!res.ok || data.error) { setError(data.error || 'Failed to switch model'); return; }
-      // Reflect the switch in the label now. selection.id is the resolved wire id
-      // even for the default choice (which POSTs null), so the label is right in
-      // both cases; the next turn's session:model event confirms it.
+      // Reflect the switch in the label now; the next turn's session:model event
+      // confirms it.
       if (selection.id) onSwitched?.(selection.id);
       onOpenChange(false);
     } catch (err) {
@@ -76,7 +78,7 @@ export default function ModelPickerDialog({
     } finally {
       setApplying(false);
     }
-  }, [sessionId, selection.id, selection.isDefault, onOpenChange, onSwitched]);
+  }, [sessionId, selection.id, onOpenChange, onSwitched]);
 
   return (
     <>
