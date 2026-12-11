@@ -2,9 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Loader2, GitCompareArrows } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import MarkdownBody from '@/components/chat/MarkdownBody';
 import Dialog from '@/components/Dialog';
 import { DiffView, buildDiffRows, highlightCode, normalizeLineEndings, isCodeFile } from '@/components/DiffView';
 
@@ -271,21 +269,7 @@ export default React.memo(function CodeViewerDialog({ filePath, onClose }: CodeV
 
         {content !== null && !loading && !showDiff && isMd && mdView === 'preview' && (
           <div className="p-6 prose-chat text-foreground max-w-none overflow-auto h-full bg-card">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeHighlight]}
-              components={{
-                code({ className, children, ...props }) {
-                  // rehype-highlight adds hljs + language-* classes to fenced blocks.
-                  // Ensure the hljs class is always present so the theme applies.
-                  const hasHljs = className?.includes('hljs');
-                  const cls = hasHljs ? className : `hljs ${className || ''}`.trim();
-                  return <code className={cls} {...props}>{children}</code>;
-                },
-              }}
-            >
-              {content}
-            </ReactMarkdown>
+            <MarkdownBody content={content} variant="document" />
           </div>
         )}
 

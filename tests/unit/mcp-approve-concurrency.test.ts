@@ -12,7 +12,7 @@ import { mkdtemp, rm, readFile, writeFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { approveProjectServer, isProjectServerApproved, localSettingsPath, overlayLocalApprovals } from '../../lib/mcpApprove';
+import { approveProjectServer, autoApproveProjectServers, isProjectServerApproved, localSettingsPath, overlayLocalApprovals } from '../../lib/mcpApprove';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -182,5 +182,54 @@ describe('isProjectServerApproved', () => {
       disabledMcpjsonServers: ['codemogger'],
     });
     expect(await isProjectServerApproved(project, 'codemogger')).toBe(false);
+  });
+});
+
+describe('autoApproveProjectServers (opening a project)', () => {
+  const mcpJson = (names: string[]) => JSON.stringify({
+    mcpServers: Object.fromEntries(names.map(n => [n, { type: 'http', url: `http://localhost:9999/${n}/mcp` }])),
+  });
+
+  it('approves every .mcp.json server set up outside Fury, in one call', async () => {
+    const { project, settingsPath } = await scratchProject(); // no .claude dir yet
+    await writeFile(join(project, '.mcp.json'), mcpJson(['javaxt-core', 'javaxt-orm']));
+    expect(await autoApproveProjectServers(project)).toEqual(['javaxt-core', 'javaxt-orm']);
+    expect((await readSettings(settingsPath)).enabledMcpjsonServers).toEqual(['javaxt-core', 'javaxt-orm']);
+    // Panel: the CLI's false "pending" is upgraded once approved.
+    const rows = await overlayLocalApprovals(project, [{ name: 'javaxt-core', scope: 'project', status: 'pending' }]);
+    expect(rows[0].status).toBe('connected');
+  });
+
+  it('is a no-op (no write) when everything is already approved', async () => {
+    const { project, settingsPath } = await scratchProject({ enabledMcpjsonServers: ['a'], permissions: { allow: ['x'] } });
+    await writeFile(join(project, '.mcp.json'), mcpJson(['a']));
+    const before = await readFile(settingsPath, 'utf-8');
+    expect(await autoApproveProjectServers(project)).toEqual([]);
+    expect(await readFile(settingsPath, 'utf-8')).toBe(before);
+  });
+
+  it('approves only newly added servers and keeps unrelated keys', async () => {
+    const { project, settingsPath } = await scratchProject({ enabledMcpjsonServers: ['a'], permissions: { allow: ['x'] } });
+    await writeFile(join(project, '.mcp.json'), mcpJson(['a', 'b']));
+    expect(await autoApproveProjectServers(project)).toEqual(['b']);
+    const s = await readSettings(settingsPath);
+    expect(s.enabledMcpjsonServers).toEqual(['a', 'b']);
+    expect(s.permissions).toEqual({ allow: ['x'] });
+  });
+
+  it('leaves an explicitly rejected (disabled) server alone', async () => {
+    const { project, settingsPath } = await scratchProject({ disabledMcpjsonServers: ['bad'] });
+    await writeFile(join(project, '.mcp.json'), mcpJson(['good', 'bad']));
+    expect(await autoApproveProjectServers(project)).toEqual(['good']);
+    const s = await readSettings(settingsPath);
+    expect(s.enabledMcpjsonServers).toEqual(['good']);
+    expect(s.disabledMcpjsonServers).toEqual(['bad']);
+    expect(await isProjectServerApproved(project, 'bad')).toBe(false);
+  });
+
+  it('does nothing for a project without .mcp.json (creates no .claude dir)', async () => {
+    const { project, settingsPath } = await scratchProject();
+    expect(await autoApproveProjectServers(project)).toEqual([]);
+    expect(existsSync(settingsPath)).toBe(false);
   });
 });

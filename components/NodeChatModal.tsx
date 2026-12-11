@@ -2,9 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import MarkdownBody from '@/components/chat/MarkdownBody';
 import Dialog from '@/components/Dialog';
 import { Button } from '@/components/ui/button';
 import RichTextEditor from '@/components/RichTextEditor';
@@ -368,12 +366,7 @@ export default function NodeChatModal({
                         </div>
                         {message.role === 'assistant' ? (
                           <div className="prose-chat max-w-none">
-                            <ReactMarkdown
-                              remarkPlugins={[remarkGfm]}
-                              rehypePlugins={[rehypeHighlight]}
-                            >
-                              {message.content}
-                            </ReactMarkdown>
+                            <MarkdownBody content={message.content} variant="plain" />
                           </div>
                         ) : (
                           <div className="whitespace-pre-wrap break-words text-sm">
@@ -390,12 +383,7 @@ export default function NodeChatModal({
                       <div className="max-w-[80%] rounded-lg pl-4 pr-2 py-2 bg-muted text-foreground border border-border">
                         <div className="text-xs opacity-70 mb-1">Claude</div>
                         <div className="prose-chat max-w-none">
-                          <ReactMarkdown
-                            remarkPlugins={[remarkGfm]}
-                            rehypePlugins={[rehypeHighlight]}
-                          >
-                            {streamingMessage}
-                          </ReactMarkdown>
+                          <MarkdownBody content={streamingMessage} variant="plain" />
                         </div>
                         {toolActivity && (
                           <div className="text-xs text-primary mt-2 italic">

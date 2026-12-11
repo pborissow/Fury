@@ -9,10 +9,11 @@
  * testMatch never collects it as a test — same convention as find-session.ts) so
  * the drives stay consistent instead of triplicating the boilerplate.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { findSessionJsonlDir } from '../../lib/sessionPaths';
+import { projectPathToSlug } from '../../lib/utils';
 import { furyLogsDir } from '../../lib/furyHome';
 
 export const BASE_URL = 'http://localhost:3879';
@@ -110,12 +111,44 @@ export async function driveTurn(
 }
 
 /**
+ * The ~/.claude/projects/<slug> dirs a session of `project` can live in: where
+ * its JSONL is now (if it still exists), else the slug of the path and of its
+ * realpath (a subst drive / symlink gives a different slug).
+ */
+function projectDirsFor(sessionId: string, project: string): string[] {
+  const base = join(homedir(), '.claude', 'projects');
+  const dirs = new Set<string>();
+  const loc = findSessionJsonlDir(sessionId, project);
+  if (loc) dirs.add(loc.dir);
+  dirs.add(join(base, projectPathToSlug(project)));
+  try { dirs.add(join(base, projectPathToSlug(realpathSync(project)))); } catch { /* scratch dir already gone */ }
+  return [...dirs];
+}
+
+/**
+ * Remove a session's on-disk folder `<projectDir>/<sessionId>/` — subagent
+ * transcripts (`subagents/agent-*.jsonl`, several MB per run of a subagent
+ * drive) and tool-result spill files — then the project dir itself once empty.
+ */
+function removeSessionFolders(sessionId: string, projectDirs: string[]): void {
+  for (const dir of projectDirs) {
+    try { rmSync(join(dir, sessionId), { recursive: true, force: true }); } catch { /* best effort */ }
+    try { if (existsSync(dir) && readdirSync(dir).length === 0) rmSync(dir, { recursive: true }); } catch { /* best effort */ }
+  }
+}
+
+/**
  * Full teardown for a driven session: delete via the API (kills the CLI, forgets
- * the session), then a disk fallback for the JSONL, any leftover PID file, and the
- * history.jsonl entries. Safe to call in afterAll with a possibly-null id.
+ * the session), then a disk fallback for the JSONL, the session's folder
+ * (subagent transcripts), any leftover PID file, and the history.jsonl entries;
+ * the ~/.claude/projects dir goes too once nothing is left in it. Safe to call
+ * in afterAll with a possibly-null id.
  */
 export async function cleanupSession(sessionId: string | null, project: string): Promise<void> {
   if (!sessionId) return;
+  // Resolved BEFORE the API delete: the lookup finds the dir by the JSONL, which
+  // the delete removes.
+  const projectDirs = projectDirsFor(sessionId, project);
   try {
     await fetch(
       `${BASE_URL}/api/session?sessionId=${encodeURIComponent(sessionId)}&project=${encodeURIComponent(project)}`,
@@ -124,6 +157,7 @@ export async function cleanupSession(sessionId: string | null, project: string):
   } catch { /* server down — disk fallback below */ }
   try { const p = jsonlPath(sessionId, project); if (p) rmSync(p); } catch { /* best effort */ }
   reapPidFiles((e) => e.sessionId === sessionId);
+  removeSessionFolders(sessionId, projectDirs);
   try {
     const hist = join(homedir(), '.claude', 'history.jsonl');
     if (existsSync(hist)) {
@@ -131,4 +165,34 @@ export async function cleanupSession(sessionId: string | null, project: string):
       writeFileSync(hist, kept.join('\n'));
     }
   } catch { /* best effort */ }
+}
+
+/**
+ * Wait until a session's turn (and any background work) has finished: two
+ * consecutive /api/health readings of not-processing, not-background-active,
+ * after `settleMs` (a just-POSTed turn may not report processing yet).
+ */
+export async function waitForIdle(sessionId: string, opts: { timeoutMs?: number; settleMs?: number } = {}): Promise<void> {
+  const { timeoutMs = 180_000, settleMs = 2000 } = opts;
+  await sleep(settleMs);
+  const t0 = Date.now();
+  let idleReadings = 0;
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const h = await (await fetch(`${BASE_URL}/api/health?sessionId=${encodeURIComponent(sessionId)}`)).json();
+      idleReadings = !h.isProcessing && !h.backgroundActive ? idleReadings + 1 : 0;
+      if (idleReadings >= 2) return;
+    } catch { idleReadings = 0; }
+    await sleep(1000);
+  }
+  throw new Error(`waitForIdle: ${sessionId} still busy after ${timeoutMs}ms`);
+}
+
+/** Drive `prompts` as consecutive turns of one session, each to completion. */
+export async function seedTurns(sessionId: string, project: string, prompts: string[]): Promise<void> {
+  for (const prompt of prompts) {
+    const res = await driveTurn(sessionId, project, prompt);
+    if (!res.ok) throw new Error(`seedTurns: turn rejected (${res.status}): ${prompt.slice(0, 60)}`);
+    await waitForIdle(sessionId);
+  }
 }

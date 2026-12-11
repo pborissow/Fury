@@ -237,6 +237,38 @@ export type StateVerdict =
   | { valid: false; reason: FullRewriteReason; state: ArchiveState | null };
 
 /**
+ * Is the file still the archived bytes plus an append? Returns the reason it
+ * isn't, or null (§6.4 step 2). Shared by the archiver and the /api/transcript
+ * page cache (lib/transcriptPageCache.ts). Reads ONLY through `view` (see FileView). The
+ * image scrub SHORTENS earlier turns in the live JSONL, which shifts every
+ * later byte and so changes the tail window.
+ *
+ * NOT detected: a same-length in-place edit outside both 4 KB windows. No code
+ * path makes one today — keep it that way (anything that rewrites a transcript
+ * must change its length near the end, or call invalidateArchive).
+ */
+export async function appendOnlyViolation(
+  view: FileView,
+  s: Pick<ArchiveState, 'archivedBytes' | 'headHash' | 'tailHash' | 'resumeBytes'>,
+): Promise<FullRewriteReason | null> {
+  if (view.size < s.archivedBytes) return 'shrank';
+  if (s.archivedBytes === 0) return null;
+  const [ts, te] = tailWindow(s.archivedBytes);
+  const tail = await view.read(ts, te);
+  if (tail.length !== te - ts) return 'shrank';
+  if (tail[tail.length - 1] !== 0x0a) return 'noNewline';
+  const [hs, he] = headWindow(s.archivedBytes);
+  if (sha256(await view.read(hs, he)) !== s.headHash) return 'headHash';
+  if (sha256(tail) !== s.tailHash) return 'tailHash';
+  // The resume offset must still start a line.
+  if (s.resumeBytes > 0) {
+    const before = await view.read(s.resumeBytes - 1, s.resumeBytes);
+    if (before[0] !== 0x0a) return 'stateMismatch';
+  }
+  return null;
+}
+
+/**
  * The validity rule (§6.3). State may be used only if ALL hold:
  *  1. the row exists and its format/parser versions are current;
  *  2. its token equals sessions.jsonl_hash, which is not NULL;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useEffectEvent, useCallback, useRef, type RefObject } from 'react';
+import { useState, useEffect, useEffectEvent, useCallback, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
 import type { RichTextEditorHandle } from '@/components/RichTextEditor';
 import type { StreamEvent } from '@/components/StreamEventsPanel';
 import type { ComposerAttachments } from '@/components/composer/useComposerAttachments';
@@ -22,6 +22,13 @@ import {
 } from '@/lib/sessionEvents';
 import { projectEnvelope } from '@/lib/envelopeProjection';
 import { findRewindCutIndex, lastClaudeBubble } from '@/lib/transcriptTurns';
+import {
+  applyOlder, applyRefresh, applyTail, emptyTranscriptState, findRewindCut, insertPlan, planMessage,
+  refreshFromSeq, trimToLastPage,
+  type PagedTranscriptResponse, type SeqMsg, type TranscriptState,
+} from '@/lib/transcriptPaging';
+import { dropCachedTranscript, getCachedTranscript, putCachedTranscript } from '@/lib/transcriptCache';
+import { measurePageSizing } from '@/lib/pageSizing';
 import type { Message, TranscriptMsg, TranscriptImagePart } from '@/lib/types';
 import type { AttachedImage } from '@/lib/clientImage';
 import type { TurnMeta } from '@/lib/transcriptParser';
@@ -38,6 +45,70 @@ const generateUUID = () => {
 };
 
 type SpeakableMsg = TranscriptMsg & { turnMeta?: TurnMeta };
+/** A loaded transcript message: always carries its absolute index (`seq`). */
+type HistoryMsgBase = TranscriptMsg & { turnMeta?: TurnMeta };
+type HistoryMsg = SeqMsg<HistoryMsgBase>;
+/** What the conversation renders: loaded messages plus the plan bubble (no seq). */
+type DisplayMsg = HistoryMsgBase & { seq?: number };
+type TranscriptPage = PagedTranscriptResponse<HistoryMsgBase>;
+
+/** Pinned = within this distance of the bottom (§4.5). */
+const PIN_THRESHOLD_PX = 80;
+/** After open, keep the view on the bottom while late layout (images, code) settles. */
+const HOLD_BOTTOM_MS = 1500;
+
+/** The /api/transcript URL for a paged request. */
+function transcriptUrl(sessionId: string, project: string, params: Record<string, string | number | undefined>): string {
+  const q = new URLSearchParams({ sessionId, project });
+  for (const [k, v] of Object.entries(params)) if (v !== undefined) q.set(k, String(v));
+  return `/api/transcript?${q.toString()}`;
+}
+
+/**
+ * The scroll anchor: the first bubble row that STARTS on screen, and its offset
+ * from the scroller's top. Anything that changes height above it — a prepended
+ * page, an image above finishing loading, even inside a row straddling the top
+ * edge — is compensated by keeping this row where it is. (Falls back to the row
+ * straddling the top when none starts on screen: one bubble taller than the
+ * viewport.) Rows are in document order with increasing tops: binary search.
+ */
+interface ScrollAnchor {
+  key: string;
+  /** The row's offset from the scroller's top when captured. */
+  offset: number;
+  /** scrollTop when captured: a scroll since then (whose scroll event hasn't
+   *  refreshed the anchor yet) moves every row by the same amount. */
+  scrollTop: number;
+}
+
+function captureAnchor(scroller: HTMLElement): ScrollAnchor | null {
+  const rows = scroller.querySelectorAll<HTMLElement>('[data-anchor-key]');
+  if (rows.length === 0) return null;
+  const top = scroller.getBoundingClientRect().top;
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].getBoundingClientRect().top >= top) hi = mid;
+    else lo = mid + 1;
+  }
+  const row = rows[Math.min(lo, rows.length - 1)];
+  return { key: row.dataset.anchorKey!, offset: row.getBoundingClientRect().top - top, scrollTop: scroller.scrollTop };
+}
+
+function findAnchorEl(scroller: HTMLElement, key: string): HTMLElement | null {
+  return scroller.querySelector<HTMLElement>(`[data-anchor-key="${CSS.escape(key)}"]`);
+}
+
+/** Put `anchor`'s row back where it belongs; returns whether the row was found. */
+function restoreAnchor(scroller: HTMLElement, anchor: ScrollAnchor): boolean {
+  const node = findAnchorEl(scroller, anchor.key);
+  if (!node) return false;
+  const expected = anchor.offset - (scroller.scrollTop - anchor.scrollTop);
+  const delta = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - expected;
+  if (Math.abs(delta) >= 0.5) scroller.scrollTop += delta;
+  return true;
+}
 
 export interface SessionStreamOptions {
   viewed: ViewedSession;
@@ -49,7 +120,7 @@ export interface SessionStreamOptions {
   drafts: SessionDrafts;
   tts: ReturnType<typeof useTts>;
   setCurrentModel: (model: string | null) => void;
-  history: Pick<ReturnType<typeof useSessionHistory>, 'history' | 'setHistory' | 'setLiveSessionIds'>;
+  history: Pick<ReturnType<typeof useSessionHistory>, 'history' | 'setHistory' | 'setLiveSessionIds' | 'liveSessionIds'>;
   ask: Pick<ReturnType<typeof useAskUserQuestion>, 'applyFromBuffer' | 'park' | 'openCli' | 'clear'>;
   limits: Pick<ReturnType<typeof useLimitHandling>, 'raise' | 'lastSendRef'>;
 }
@@ -70,7 +141,7 @@ export interface SessionStreamOptions {
  */
 export function useSessionStream({
   viewed, isActive, sdkSessionsEnabled, chatEditorRef, attachments, drafts, tts, setCurrentModel,
-  history: { history, setHistory, setLiveSessionIds }, ask, limits,
+  history: { history, setHistory, setLiveSessionIds, liveSessionIds }, ask, limits,
 }: SessionStreamOptions) {
   const { id: viewingTranscriptId, project: historyTranscriptProject, activeSessionRef } = viewed;
   // The callbacks this hook's effects use from the other domains. All are
@@ -111,8 +182,59 @@ export function useSessionStream({
   // Stream events for the right-panel Stream tab
   const [streamEvents, setStreamEvents] = useState<StreamEvent[]>([]);
 
-  // History transcript viewer state (renders in center panel)
-  const [historyTranscript, setHistoryTranscript] = useState<{ role: 'user' | 'assistant'; content: string; timestamp: string; turnMeta?: TurnMeta; uuid?: string; images?: TranscriptImagePart[]; askAnswer?: boolean; askQuestion?: boolean }[]>([]);
+  // The viewed session's transcript: a contiguous SUFFIX [loadedFrom, total) of
+  // the session, each message carrying its absolute `seq`, plus the paging
+  // state (docs/ticket-chat-transcript-pagination.md §4.3).
+  //
+  // Ref-first: every write goes through commitTranscript, which updates the ref
+  // SYNCHRONOUSLY before scheduling the render, so async continuations (the
+  // merges, the adjacency check, a strip) always operate on the latest value.
+  // `setHistoryTranscript` keeps the old functional-update call shape for the
+  // strip paths; the paging fields are untouched by it.
+  const transcriptRef = useRef<TranscriptState<HistoryMsgBase>>(emptyTranscriptState());
+  const [transcript, setTranscriptState] = useState<TranscriptState<HistoryMsgBase>>(transcriptRef.current);
+  // Bumped on every replacement (open, switch, reset, rewind): an older-page or
+  // refresh response issued before it must not merge into what replaced it.
+  const transcriptEpochRef = useRef(0);
+  // Request ordering for tail/refresh responses (§4.6): a late response for an
+  // older request must not overwrite a newer one already applied.
+  const transcriptReqSeqRef = useRef(0);
+  const lastAppliedReqRef = useRef(0);
+  const commitTranscript = useCallback((next: TranscriptState<HistoryMsgBase>, opts?: { replace?: boolean }) => {
+    if (opts?.replace) transcriptEpochRef.current++;
+    transcriptRef.current = next;
+    setTranscriptState(next);
+  }, []);
+  const setHistoryTranscript = useCallback((update: HistoryMsg[] | ((prev: HistoryMsg[]) => HistoryMsg[])) => {
+    const prev = transcriptRef.current;
+    const messages = typeof update === 'function' ? update(prev.messages) : update;
+    if (messages !== prev.messages) commitTranscript({ ...prev, messages });
+  }, [commitTranscript]);
+  const resetTranscript = useCallback(() => {
+    commitTranscript(emptyTranscriptState(), { replace: true });
+  }, [commitTranscript]);
+  const historyTranscript = transcript.messages;
+  // The session the transcript state belongs to (+ project), set synchronously
+  // with every switch — for requests made outside a session-scoped closure.
+  const openedRef = useRef<{ sessionId: string | null; project: string | null }>({ sessionId: null, project: null });
+  // The older-page load in flight, if any (one at a time, §4.4).
+  const olderInFlightRef = useRef<Promise<void> | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  // The last older-page load failed. Automatic loading (the top sentinel, the
+  // envelope fill) stops until a load succeeds or the user presses Retry —
+  // otherwise a failing request is re-issued the moment the sentinel's observer
+  // is rebuilt, in a tight loop.
+  const [olderError, setOlderError] = useState(false);
+  const olderErrorRef = useRef(false);
+  const setOlderFailed = useCallback((failed: boolean) => {
+    olderErrorRef.current = failed;
+    setOlderError(failed);
+  }, []);
+  // A session open is in progress (for "is this session already on screen?").
+  const openInFlightRef = useRef<string | null>(null);
+  // The open's own /api/stream-buffer fetch hasn't been issued yet: onWatching's
+  // gap-closing re-fetch would duplicate it (§4.6).
+  const openBufferPendingRef = useRef<string | null>(null);
   const [historyTranscriptLoading, setHistoryTranscriptLoading] = useState(false);
   const [transcriptOverlayMessages, setTranscriptOverlayMessages] = useState<(Message & { images?: TranscriptImagePart[] })[]>([]);
   const [transcriptStreaming, setTranscriptStreaming] = useState('');
@@ -163,6 +285,9 @@ export function useSessionStream({
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const lastAssistantRef = useRef<HTMLDivElement>(null);
   const prevAssistantCountRef = useRef(0);
+  // The last displayed assistant message when the effect last ran: a prepended
+  // older page also raises the count, but leaves the LAST assistant unchanged.
+  const prevLastAssistantRef = useRef<DisplayMsg | null>(null);
   const skipNextAssistantScrollRef = useRef(true);
 
   // Tracks the latest prompt-submission timing for the stream panel's
@@ -196,10 +321,132 @@ export function useSessionStream({
   // turn resets instead of vanishing with the live stream.
   const [mcpFailedServers, setMcpFailedServers] = useState<{ name: string; status: string }[]>([]);
 
-  // --- Scroll helper ---
-  const scrollTranscriptToBottom = () => {
-    scrollIntoViewY(transcriptEndRef.current, { behavior: 'smooth' });
-  };
+  // --- Scrolling (docs/ticket-chat-transcript-pagination.md §4.5) ---
+  // The transcript scroller and its content wrapper, from ConversationPane
+  // (callback refs held in state, so the effects below re-bind when the pane
+  // remounts — e.g. crossing the phone/desktop breakpoint).
+  const [scrollerEl, setScrollerEl] = useState<HTMLDivElement | null>(null);
+  const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
+  const scrollerElRef = useRef<HTMLDivElement | null>(null);
+  scrollerElRef.current = scrollerEl;
+  // Pinned = the user is at (within PIN_THRESHOLD_PX of) the bottom. Only then
+  // does anything auto-scroll; otherwise new content raises the pill.
+  const pinnedRef = useRef(true);
+  const [showNewMessages, setShowNewMessages] = useState(false);
+  // After open: keep sticking to the bottom while late layout settles, until
+  // the user interacts or HOLD_BOTTOM_MS pass.
+  const holdBottomUntilRef = useRef(0);
+  // A smooth scroll to the bottom is animating: its intermediate scroll events
+  // must not read as "the user scrolled up".
+  const suppressUnpinUntilRef = useRef(0);
+  // Set on open/switch; the layout effect below lands the first page at the bottom.
+  const openScrollPendingRef = useRef(false);
+  // The anchor captured just before an older page is prepended (restored after commit).
+  const prependAnchorRef = useRef<ScrollAnchor | null>(null);
+  // While NOT pinned: the row the user is looking at, refreshed on every scroll.
+  // The scroller has overflow-anchor: none (prepends are anchored by hand, and
+  // Safari has no native anchoring), so any later height change above the
+  // viewport — chiefly a thumbnail that loads after its page was prepended —
+  // is compensated from here by the ResizeObserver below.
+  const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
+  // The scrollTop Fury itself last set to correct the anchor. Its scroll event
+  // is dispatched in a LATER frame step than the correction, after more
+  // content may have shifted (another image loading); re-capturing the anchor
+  // there would bake that shift in. So corrections re-capture on the spot, and
+  // the scroll handler ignores the event they cause.
+  const ownScrollTopRef = useRef<number | null>(null);
+  /** Restore `anchor`, then make the corrected layout the new anchor. */
+  const correctToAnchor = useCallback((el: HTMLElement, anchor: ScrollAnchor) => {
+    const before = el.scrollTop;
+    if (!restoreAnchor(el, anchor)) return;
+    if (el.scrollTop !== before) ownScrollTopRef.current = el.scrollTop;
+    scrollAnchorRef.current = captureAnchor(el);
+  }, []);
+
+  /** Scroll to the bottom and re-pin. Instant by default; smooth only for user actions. */
+  const scrollTranscriptToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    pinnedRef.current = true;
+    setShowNewMessages(false);
+    const el = scrollerElRef.current;
+    if (!el) return;
+    if (behavior === 'smooth') {
+      suppressUnpinUntilRef.current = Date.now() + 800;
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  /** Page sizing for the next request, measured from the scroller now (§4.4). */
+  const pageSizing = useCallback(() => measurePageSizing(scrollerElRef.current), []);
+
+  // Track pinned from scroll position; any deliberate user input ends the
+  // post-open bottom hold and any smooth-scroll grace period.
+  //
+  // Only a scroll that MOVED UP unpins. Content growing below the viewport
+  // doesn't change scrollTop, yet the scroll event our own jump-to-bottom
+  // dispatches can be handled after such growth — reading that as "the user
+  // left the bottom" stranded the view short of the bottom on open.
+  useEffect(() => {
+    const el = scrollerEl;
+    if (!el) return;
+    let lastTop = el.scrollTop;
+    const onScroll = () => {
+      const top = el.scrollTop;
+      const own = ownScrollTopRef.current;
+      ownScrollTopRef.current = null;
+      if (own !== null && Math.abs(top - own) < 1) {
+        // Fury's own anchor correction: the anchor was captured right after it.
+        lastTop = top;
+        return;
+      }
+      const movedUp = top < lastTop - 1;
+      lastTop = top;
+      const distance = el.scrollHeight - top - el.clientHeight;
+      if (distance <= PIN_THRESHOLD_PX) {
+        pinnedRef.current = true;
+        setShowNewMessages(false);
+      } else if (movedUp && Date.now() >= suppressUnpinUntilRef.current) {
+        pinnedRef.current = false;
+        holdBottomUntilRef.current = 0;
+      }
+      scrollAnchorRef.current = pinnedRef.current ? null : captureAnchor(el);
+    };
+    const onUserIntent = () => {
+      suppressUnpinUntilRef.current = 0;
+      holdBottomUntilRef.current = 0;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', onUserIntent, { passive: true });
+    el.addEventListener('touchstart', onUserIntent, { passive: true });
+    el.addEventListener('keydown', onUserIntent);
+    el.addEventListener('pointerdown', onUserIntent);
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', onUserIntent);
+      el.removeEventListener('touchstart', onUserIntent);
+      el.removeEventListener('keydown', onUserIntent);
+      el.removeEventListener('pointerdown', onUserIntent);
+    };
+  }, [scrollerEl]);
+
+  // Content changed height (runs after layout, before paint):
+  //  - pinned (or holding after open): a streamed bubble, an image that loads,
+  //    a code block that lays out late — keep the view on the bottom;
+  //  - scrolled up: keep the row being read where it is (scrollAnchorRef).
+  useEffect(() => {
+    const el = scrollerEl;
+    if (!el || !contentEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (pinnedRef.current || Date.now() < holdBottomUntilRef.current) {
+        el.scrollTop = el.scrollHeight;
+      } else if (scrollAnchorRef.current) {
+        correctToAnchor(el, scrollAnchorRef.current);
+      }
+    });
+    ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [scrollerEl, contentEl, correctToAnchor]);
 
   // --- Ref sync effects ---
 
@@ -259,18 +506,33 @@ export function useSessionStream({
   // refetch that feeds the modal), and reacting to the raw growth is what
   // scrolled the panel to the previous turn instead of the dots (the
   // 2026-09-14 macOS report — see the assistant-scroll effect below).
-  const { envelopeOpen, displayedTranscript, envelopeHidden, envelopeUserEcho } = projectEnvelope({
-    transcript: historyTranscript,
+  //
+  // The plan bubble is not a parser message (it has no seq): it is inserted
+  // after the message with seq === plan.afterSeq, BEFORE the projection, exactly
+  // where the legacy response spliced it. Memoized throughout so an unrelated
+  // re-render doesn't hand the renderer new arrays.
+  const planMsg = useMemo<DisplayMsg | null>(
+    () => (transcript.plan ? planMessage(transcript.plan) : null),
+    [transcript.plan],
+  );
+  const transcriptWithPlan = useMemo(
+    () => insertPlan<DisplayMsg>(historyTranscript, transcript.plan, planMsg),
+    [historyTranscript, transcript.plan, planMsg],
+  );
+  const { envelopeOpen, displayedTranscript, envelopeHidden, envelopeUserEcho } = useMemo(() => projectEnvelope({
+    transcript: transcriptWithPlan,
     live,
     livenessDotsEnabled,
     overlay: transcriptOverlayMessages,
-  });
-  // Auto-scroll transcript viewer during streaming
+  }), [transcriptWithPlan, live, livenessDotsEnabled, transcriptOverlayMessages]);
+
+  // Auto-scroll transcript viewer during streaming — only while pinned; a user
+  // reading older content gets the "new messages" pill instead (§4.5).
   useEffect(() => {
-    if (transcriptStreaming) {
-      scrollTranscriptToBottom();
-    }
-  }, [transcriptStreaming]);
+    if (!transcriptStreaming) return;
+    if (pinnedRef.current) scrollTranscriptToBottom();
+    else setShowNewMessages(true);
+  }, [transcriptStreaming, scrollTranscriptToBottom]);
 
   // Freeze the elapsed-time counter when the first stream chunk arrives —
   // this is the "time to first chunk" measurement. Fall back to freezing
@@ -313,28 +575,309 @@ export function useSessionStream({
     if (historyTranscriptLoading) {
       skipNextAssistantScrollRef.current = true;
       prevAssistantCountRef.current = 0;
+      prevLastAssistantRef.current = null;
       return;
     }
-    const assistantCount = displayedTranscript.reduce(
-      (n, m) => (m.role === 'assistant' ? n + 1 : n),
-      0,
-    );
-    if (assistantCount > prevAssistantCountRef.current && !skipNextAssistantScrollRef.current) {
-      requestAnimationFrame(() => {
-        scrollIntoViewY(lastAssistantRef.current, { behavior: 'smooth', block: 'start' });
-      });
+    let assistantCount = 0;
+    let lastAssistant: DisplayMsg | null = null;
+    for (const m of displayedTranscript) {
+      if (m.role === 'assistant') {
+        assistantCount++;
+        lastAssistant = m;
+      }
+    }
+    // A NEW answer at the end — not an older page prepended above (same last
+    // assistant), and not a refresh that only re-sent it (reconcileMessages
+    // keeps unchanged objects).
+    const newAnswer = assistantCount > prevAssistantCountRef.current
+      && lastAssistant !== prevLastAssistantRef.current;
+    if (newAnswer && !skipNextAssistantScrollRef.current) {
+      if (!pinnedRef.current) {
+        // The user is reading older content: don't move the view (§4.5).
+        setShowNewMessages(true);
+      } else {
+        requestAnimationFrame(() => {
+          const el = scrollerElRef.current;
+          const target = lastAssistantRef.current;
+          if (!el || !target) return;
+          // Scrolling to the answer's start deliberately leaves the bottom:
+          // unpin first, or the pinned ResizeObserver would snap it back. If the
+          // start is already within the pin zone, just stay pinned at the bottom.
+          const startTop = el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top;
+          if (el.scrollHeight - el.clientHeight - startTop <= PIN_THRESHOLD_PX) {
+            scrollTranscriptToBottom();
+            return;
+          }
+          pinnedRef.current = false;
+          holdBottomUntilRef.current = 0;
+          scrollIntoViewY(target, { behavior: 'smooth', block: 'start' });
+        });
+      }
     }
     prevAssistantCountRef.current = assistantCount;
+    prevLastAssistantRef.current = lastAssistant;
     skipNextAssistantScrollRef.current = false;
-  }, [displayedTranscript, historyTranscriptLoading]);
+  }, [displayedTranscript, historyTranscriptLoading, scrollTranscriptToBottom]);
+
+  // Open / switch: once the first page is on screen, land on the bottom
+  // INSTANTLY (before paint), then hold it while late layout settles (§4.5).
+  useLayoutEffect(() => {
+    if (!openScrollPendingRef.current || historyTranscriptLoading) return;
+    const el = scrollerEl;
+    if (!el) return;
+    openScrollPendingRef.current = false;
+    pinnedRef.current = true;
+    setShowNewMessages(false);
+    el.scrollTop = el.scrollHeight;
+    holdBottomUntilRef.current = Date.now() + HOLD_BOTTOM_MS;
+  }, [transcript, historyTranscriptLoading, scrollerEl]);
+
+  // An older page was prepended: keep the topmost visible turn where it was
+  // (Chrome's native anchoring is off on the scroller — overflow-anchor: none).
+  // Pinned (a short first page, the user at the bottom) stays on the bottom.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    if (!anchor) return;
+    prependAnchorRef.current = null;
+    const el = scrollerElRef.current;
+    if (!el) return;
+    if (pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    // Later height changes (the new page's images loading) keep this same row in place.
+    correctToAnchor(el, anchor);
+  }, [transcript, correctToAnchor]);
 
   // NOTE: the live-token overlay used to need a reconciliation effect here to
   // drop it once the archived baseline caught up. The context overlay needs no
   // such thing — it's an absolute level that the archive converges to on its
   // own, so a stale overlay can only ever be superseded, never double-counted.
 
+  // --- Paged transcript requests (docs/ticket-chat-transcript-pagination.md) ---
+
+  /** GET a paged response; null on a non-OK status. */
+  const fetchPage = useCallback(async (url: string): Promise<TranscriptPage | null> => {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data?.messages) ? data as TranscriptPage : null;
+  }, []);
+
+  /** The last page of `sessionId`, sized to the viewport. */
+  const fetchTailPage = useCallback(
+    (sessionId: string, project: string) => fetchPage(transcriptUrl(sessionId, project, { page: 'tail', ...pageSizing() })),
+    [fetchPage, pageSizing],
+  );
+
+  /**
+   * THE refetch path (§6 rows 2, 3, 5, 6, 7, 8): request only the unsettled tail
+   * (`fromSeq`), merge it with applyRefresh — the loaded older pages and the
+   * settled prefix keep their objects — or applyTail when the server says the
+   * generation changed (`reset`).
+   *
+   * Each call site passes its own guard, evaluated when the response lands
+   * (exactly where the old full-refetch evaluated it), and its own side effects
+   * (overlay clear, TTS) in onCommitted, which receives the merged state.
+   */
+  const refreshTail = useCallback(async (
+    mySessionId: string,
+    myProject: string,
+    opts: { canCommit: () => boolean; onCommitted?: (state: TranscriptState<HistoryMsgBase>) => void },
+    retried = false,
+  ): Promise<void> => {
+    const reqNo = ++transcriptReqSeqRef.current;
+    const epoch = transcriptEpochRef.current;
+    const st = transcriptRef.current;
+    const url = st.gen
+      ? transcriptUrl(mySessionId, myProject, { fromSeq: refreshFromSeq(st), gen: st.gen })
+      : transcriptUrl(mySessionId, myProject, { page: 'tail', ...pageSizing() });
+    let data: TranscriptPage | null;
+    try {
+      data = await fetchPage(url);
+    } catch {
+      return;
+    }
+    if (!data || activeSessionRef.current !== mySessionId || !opts.canCommit()) return;
+    // Stale: something replaced the transcript since (switch / rewind / reset),
+    // or a newer tail/refresh response was already applied.
+    if (epoch !== transcriptEpochRef.current || reqNo < lastAppliedReqRef.current) return;
+    let next: TranscriptState<HistoryMsgBase> | null;
+    if (data.reset || !st.gen) {
+      next = applyTail(data);
+    } else {
+      next = applyRefresh(transcriptRef.current, data);
+      if (!next) {
+        // Can't merge without a hole (the suffix was stripped after the request
+        // went out): ask again from what is held now. Never shrink to a tail.
+        if (!retried) await refreshTail(mySessionId, myProject, opts, true);
+        return;
+      }
+    }
+    lastAppliedReqRef.current = reqNo;
+    if (data.reset) openScrollPendingRef.current = true;
+    commitTranscript(next, { replace: !!data.reset || !st.gen });
+    opts.onCommitted?.(next);
+  }, [activeSessionRef, commitTranscript, fetchPage, pageSizing]);
+
+  /**
+   * Prepend the page before `loadedFrom` (§4.4); `includeSeq` extends it to a
+   * deep-link target. One at a time: while a load is in flight, calls return
+   * that load's promise (so a caller that needs the page can await it and ask
+   * again).
+   */
+  const loadOlder = useCallback((includeSeq?: number): Promise<void> => {
+    if (olderInFlightRef.current) return olderInFlightRef.current;
+    const st = transcriptRef.current;
+    const { sessionId: mySessionId, project: myProject } = openedRef.current;
+    if (!st.hasMore || !st.gen || !mySessionId || !myProject) return Promise.resolve();
+    if (activeSessionRef.current !== mySessionId) return Promise.resolve();
+    setLoadingOlder(true);
+    const epoch = transcriptEpochRef.current;
+    const run = async () => {
+      let data: TranscriptPage | null = null;
+      try {
+        data = await fetchPage(transcriptUrl(mySessionId, myProject, {
+          beforeSeq: st.loadedFrom, gen: st.gen, includeSeq, ...pageSizing(),
+        }));
+      } catch {
+        data = null;
+      }
+      // A switch (beginViewing) already dropped this load and reset the flag; a
+      // replacement in the same session (rewind, reset) did not.
+      const mine = olderInFlightRef.current === load;
+      if (mine) olderInFlightRef.current = null;
+      if (activeSessionRef.current !== mySessionId || epoch !== transcriptEpochRef.current) {
+        if (mine) setLoadingOlder(false);
+        return;
+      }
+      // Same tick as the commit below, so the loading row and the prepend land
+      // in one render (the anchor is measured against that layout).
+      setLoadingOlder(false);
+      if (!data) {
+        setOlderFailed(true);
+        return;
+      }
+      await applyOlderPage(data, mySessionId, myProject, epoch);
+    };
+    const load: Promise<void> = run();
+    olderInFlightRef.current = load;
+    return load;
+  }, [activeSessionRef, fetchPage, pageSizing, setOlderFailed]); // eslint-disable-line react-hooks/exhaustive-deps -- applyOlderPage is defined below and only uses refs + stable callbacks
+
+  async function applyOlderPage(data: TranscriptPage | null, mySessionId: string, myProject: string, epoch: number): Promise<void> {
+    if (!data) return;
+    setOlderFailed(false);
+    if (data.reset) {
+      // The transcript changed under us (rewind, replaced file): start over at the bottom.
+      lastAppliedReqRef.current = ++transcriptReqSeqRef.current;
+      openScrollPendingRef.current = true;
+      commitTranscript(applyTail(data), { replace: true });
+      return;
+    }
+    const merged = applyOlder(transcriptRef.current, data);
+    if (!merged) {
+      // Not adjacent to what is held: reload the tail rather than merge.
+      const reqNo = ++transcriptReqSeqRef.current;
+      const tail = await fetchTailPage(mySessionId, myProject).catch(() => null);
+      if (activeSessionRef.current !== mySessionId || epoch !== transcriptEpochRef.current) return;
+      if (!tail) {
+        // Nothing changed on screen: auto-loading would just ask again.
+        setOlderFailed(true);
+        return;
+      }
+      if (reqNo < lastAppliedReqRef.current) return;
+      lastAppliedReqRef.current = reqNo;
+      openScrollPendingRef.current = true;
+      setOlderFailed(false);
+      commitTranscript(applyTail(tail), { replace: true });
+      return;
+    }
+    const el = scrollerElRef.current;
+    prependAnchorRef.current = el ? captureAnchor(el) ?? { key: '', offset: 0, scrollTop: el.scrollTop } : null;
+    commitTranscript(merged);
+  }
+
+  /** The user pressed Retry on a failed older page. */
+  const retryOlder = useCallback(() => {
+    setOlderFailed(false);
+    void loadOlder();
+  }, [loadOlder, setOlderFailed]);
+
+  /**
+   * Is `sessionId` already on screen (loaded, or being opened)? A sidebar click
+   * on it is then a no-op. A session whose open FAILED is not "on screen", so
+   * clicking it again retries the load.
+   */
+  const isShowing = useCallback((sessionId: string) =>
+    activeSessionRef.current === sessionId
+      && (openInFlightRef.current === sessionId || transcriptRef.current.gen !== ''),
+  [activeSessionRef]);
+
+  /**
+   * Make sure the message with `seq` is loaded (Search deep link, §6 row 12):
+   * one `includeSeq` request normally suffices; a load already in flight (the
+   * sentinel's) is awaited first.
+   */
+  const ensureSeqLoaded = useCallback(async (seq: number): Promise<void> => {
+    // A user action: bounded attempts, regardless of an earlier auto-load failure.
+    for (let guard = 0; guard < 5; guard++) {
+      const st = transcriptRef.current;
+      if (!st.gen || !st.hasMore || seq >= st.loadedFrom) return;
+      await loadOlder(seq);
+    }
+  }, [loadOlder]);
+
+  // Envelope invariant (§5.4): the open envelope's hidden messages and user
+  // echo read everything committed since envelopeStartedAt, so it must be
+  // fully loaded. Load older pages until the oldest loaded message predates it.
+  const envelopeStartedAt = envelopeOpen ? live?.envelopeStartedAt ?? null : null;
+  useEffect(() => {
+    if (envelopeStartedAt == null || !transcript.hasMore || loadingOlder || olderError) return;
+    const first = transcript.messages[0];
+    const firstTs = first?.timestamp ? Date.parse(first.timestamp) : NaN;
+    if (Number.isFinite(firstTs) && firstTs < envelopeStartedAt) return;
+    void loadOlder();
+  }, [envelopeStartedAt, transcript, loadingOlder, olderError, loadOlder]);
+
+  /** Remember the session being left, if idle, for an instant switch back (§4.6). */
+  const snapshotViewedSession = () => {
+    const id = openedRef.current.sessionId;
+    const st = transcriptRef.current;
+    if (!id || id !== activeSessionRef.current || !st.gen) return;
+    const idle = !transcriptLoadingRef.current && !backgroundWorkingRef.current
+      && (!liveRef.current || liveRef.current.phase === 'idle')
+      && !liveSessionIds.has(id)
+      && transcriptOverlayMessages.length === 0;
+    if (!idle) {
+      dropCachedTranscript(id);
+      return;
+    }
+    putCachedTranscript(id, { state: st, idleAtSnapshot: true, partial: transcriptPartial });
+  };
+
+  /** Session switch: reset paging + scroll state synchronously (§5.9). */
+  const beginViewing = (sessionId: string, project: string) => {
+    openedRef.current = { sessionId, project };
+    resetTranscript();
+    olderInFlightRef.current = null;
+    setLoadingOlder(false);
+    setOlderFailed(false);
+    openScrollPendingRef.current = true;
+    pinnedRef.current = true;
+    holdBottomUntilRef.current = 0;
+    prependAnchorRef.current = null;
+    scrollAnchorRef.current = null;
+    ownScrollTopRef.current = null;
+    setShowNewMessages(false);
+    skipNextAssistantScrollRef.current = true;
+    prevAssistantCountRef.current = 0;
+    prevLastAssistantRef.current = null;
+  };
+
   // --- fetchTranscript ---
   const fetchTranscript = async (sessionId: string, project: string) => {
+    snapshotViewedSession();
     // Save current composer draft (text + attachments) before switching
     drafts.stash(viewingTranscriptId);
 
@@ -342,9 +885,19 @@ export function useSessionStream({
     // synchronously, so SSE handlers for the previous session's
     // isStillActive() return false immediately.
     viewed.select(sessionId, project);
+    beginViewing(sessionId, project);
 
-    setHistoryTranscriptLoading(true);
-    setHistoryTranscript([]);
+    // Switching back to a recently viewed IDLE session paints from the client
+    // cache at once (trimmed to the last page), then revalidates. Never a live
+    // one: `live` was just reset, so its in-flight partials couldn't be
+    // stripped until /api/stream-buffer answers — painting first would flash
+    // half-finished bubbles (§4.6).
+    const cached = getCachedTranscript<HistoryMsgBase>(sessionId);
+    const paintFromCache = !!cached && cached.idleAtSnapshot && !!cached.state.gen && !liveSessionIds.has(sessionId);
+    setHistoryTranscriptLoading(!paintFromCache);
+    if (paintFromCache) {
+      commitTranscript(trimToLastPage(cached.state, pageSizing()), { replace: true });
+    }
 
     setTranscriptOverlayMessages([]);
     setOverlayInsertPoint(null);
@@ -371,22 +924,50 @@ export function useSessionStream({
     setCurrentModel(null);
     setSubmitStartTime(null);
     setSubmitEndTime(null);
+    if (paintFromCache) setTranscriptPartial(cached.partial);
 
     // Restore composer draft (text + attachments) for the target session (or clear)
     drafts.restore(sessionId);
+    // Until the restore below issues its own /api/stream-buffer fetch, a
+    // gap-closing re-fetch by onWatching would only duplicate it.
+    openBufferPendingRef.current = sessionId;
+    openInFlightRef.current = sessionId;
+    const isStillOpen = () => activeSessionRef.current === sessionId;
     try {
-      const res = await fetch(`/api/transcript?sessionId=${encodeURIComponent(sessionId)}&project=${encodeURIComponent(project)}`);
-      let transcriptMessages: { role: 'user' | 'assistant'; content: string; timestamp: string; images?: TranscriptImagePart[] }[] = [];
-      if (res.ok) {
-        const data = await res.json();
-        transcriptMessages = data.messages || [];
+      // Cache paint: revalidate only the unsettled tail. Otherwise: the last page.
+      const reqNo = ++transcriptReqSeqRef.current;
+      const held = transcriptRef.current;
+      const data = await fetchPage(paintFromCache
+        ? transcriptUrl(sessionId, project, { fromSeq: refreshFromSeq(held), gen: held.gen })
+        : transcriptUrl(sessionId, project, { page: 'tail', ...pageSizing() }));
+      if (!isStillOpen()) return;
+      if (data) {
+        if (reqNo >= lastAppliedReqRef.current) {
+          const merged = paintFromCache && !data.reset ? applyRefresh(transcriptRef.current, data) : null;
+          if (merged) {
+            lastAppliedReqRef.current = reqNo;
+            commitTranscript(merged);
+          } else if (!paintFromCache || data.reset) {
+            lastAppliedReqRef.current = reqNo;
+            commitTranscript(applyTail(data), { replace: true });
+          } else {
+            // The cached suffix can't take the refresh: fall back to a fresh tail.
+            const tail = await fetchTailPage(sessionId, project).catch(() => null);
+            if (!isStillOpen()) return;
+            if (tail && reqNo >= lastAppliedReqRef.current) {
+              lastAppliedReqRef.current = reqNo;
+              commitTranscript(applyTail(tail), { replace: true });
+            }
+          }
+        }
         setTranscriptPartial(!!data.partial);
 
         // If the API found a prompt that was sent but never processed
         // (e.g. Claude was interrupted), pre-fill the editor so the user
         // can review and re-send it.
-        if (data.unprocessedPrompt) {
-          setTimeout(() => chatEditorRef.current?.setContent(data.unprocessedPrompt), 100);
+        const unprocessedPrompt = data.unprocessedPrompt;
+        if (unprocessedPrompt) {
+          setTimeout(() => chatEditorRef.current?.setContent(unprocessedPrompt), 100);
         }
 
         // Replay any AskUserQuestion the CLI auto-errored in --print mode
@@ -412,23 +993,25 @@ export function useSessionStream({
           // null toolUseID: the CLI path cannot answer a tool call — the
           // answer is re-sent as a fresh prose turn — so there is nothing to
           // correlate with.
-          openCliAsk(data.pendingAskUserQuestion);
+          openCliAsk(data.pendingAskUserQuestion as Parameters<typeof openCliAsk>[0]);
         }
 
         if (data.currentModel) {
           setCurrentModel(data.currentModel);
         }
       }
-      setHistoryTranscript(transcriptMessages);
 
       // Check if this session is actively processing. Restore stream state
       // from the buffer if available, and check health as a fallback.
       let detectedProcessing = false;
       try {
         const bufIssuedAt = Date.now();
+        openBufferPendingRef.current = null;
         const bufRes = await fetch(`/api/stream-buffer?sessionId=${encodeURIComponent(sessionId)}`);
+        if (!isStillOpen()) return;
         if (bufRes.ok) {
           const bufData = await bufRes.json();
+          if (!isStillOpen()) return;
           // Before the isActive branch: a parked question must re-open whether
           // or not the buffer is still active.
           applyAskFromBuffer(bufData, bufIssuedAt);
@@ -507,8 +1090,10 @@ export function useSessionStream({
       if (!detectedProcessing) {
         try {
           const healthRes = await fetch(`/api/health?sessionId=${encodeURIComponent(sessionId)}`);
+          if (!isStillOpen()) return;
           if (healthRes.ok) {
             const healthData = await healthRes.json();
+            if (!isStillOpen()) return;
             if (healthData.isProcessing) {
               setTranscriptLoading(true);
             }
@@ -521,11 +1106,14 @@ export function useSessionStream({
       }
     } catch (error) {
       console.error('Failed to fetch transcript:', error);
-      setHistoryTranscript([]);
+      // A cache paint stays on screen; otherwise there is nothing to show.
+      if (isStillOpen() && !paintFromCache) resetTranscript();
     } finally {
-      setHistoryTranscriptLoading(false);
-      // Scroll to bottom after transcript renders
-      setTimeout(() => scrollTranscriptToBottom(), 100);
+      if (openBufferPendingRef.current === sessionId) openBufferPendingRef.current = null;
+      if (openInFlightRef.current === sessionId) openInFlightRef.current = null;
+      // A later switch owns the loading flag now. (The bottom landing is the
+      // layout effect above, once this commits — no timer racing the render.)
+      if (isStillOpen()) setHistoryTranscriptLoading(false);
     }
   };
 
@@ -580,6 +1168,11 @@ export function useSessionStream({
     // recovery.
     const onWatching = (resumed: boolean) => {
       if (!shouldProcess()) return;
+      // The open's restore hasn't issued its /api/stream-buffer fetch yet: that
+      // fetch goes out AFTER this watch is confirmed, so it already closes the
+      // gap this re-fetch exists for (§4.6 — one buffer fetch per open). A
+      // reconnect (`resumed`) always re-fetches.
+      if (!resumed && openBufferPendingRef.current === mySessionId) return;
       if (resumed) {
         uiLog('info', 'chat.sse', 'resyncing after reconnect', {
           sessionId: mySessionId,
@@ -628,9 +1221,8 @@ export function useSessionStream({
             // refresh the transcript to get the final response and clear overlays.
             setTranscriptLoading(false);
             setTranscriptStreaming('');
-            fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-              .then(res => res.json())
-              .then(refreshData => {
+            void refreshTail(mySessionId, myProject, {
+              canCommit: () => {
                 // Bail if a new turn began streaming between issuing this
                 // completion refetch and its resolution. Background-task turns
                 // now re-assert processing (docs/ticket-background-task-
@@ -641,28 +1233,26 @@ export function useSessionStream({
                 // top of the stripped view; skip and let the next completion /
                 // transcript-updated refetch commit the clean state once the turn
                 // truly ends. Matches the transcript-updated and reconnect guards.
-                if (refreshData.messages && shouldProcess() && !transcriptLoadingRef.current) {
-                  setHistoryTranscript(refreshData.messages);
-                  setTranscriptOverlayMessages([]);
-                  setOverlayInsertPoint(null);
-                }
-              })
-              .catch(() => {});
+                return shouldProcess() && !transcriptLoadingRef.current;
+              },
+              onCommitted: () => {
+                setTranscriptOverlayMessages([]);
+                setOverlayInsertPoint(null);
+              },
+            });
           } else if (resumed && !transcriptLoadingRef.current) {
             // Idle across the outage, but a `transcript-updated` (e.g. from an
             // external CLI writing the JSONL) may have been missed while the
             // socket was down. Never while a turn is in flight: the JSONL then
             // holds that turn's partials, which would render as bubbles above
             // the dots (re-checked on resolve, since loading can flip meanwhile).
-            fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-              .then(res => res.json())
-              .then(refreshData => {
-                if (!refreshData.messages || !shouldProcess() || transcriptLoadingRef.current) return;
-                setHistoryTranscript(refreshData.messages);
+            void refreshTail(mySessionId, myProject, {
+              canCommit: () => shouldProcess() && !transcriptLoadingRef.current,
+              onCommitted: () => {
                 setTranscriptOverlayMessages([]);
                 setOverlayInsertPoint(null);
-              })
-              .catch(() => {});
+              },
+            });
           }
         })
         .catch(() => {});
@@ -829,9 +1419,8 @@ export function useSessionStream({
         // (archived contextTokens drops; the overlay wouldn't), which is exactly
         // the feature this branch exists for.
         setLiveContext(prev => clearContextUsage(prev, mySessionId));
-        fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-          .then(res => res.json())
-          .then(refreshData => {
+        void refreshTail(mySessionId, myProject, {
+          canCommit: () => {
             // Bail if a new turn began streaming between this idle refetch being
             // issued and its resolution — routine now that background-task turns
             // re-assert processing (docs/ticket-background-task-notification-turns-
@@ -842,18 +1431,21 @@ export function useSessionStream({
             // intermediate turn) — the next completion refetch commits the clean
             // state once the turn ends. Matches the transcript-updated (:1033) and
             // reconnect (:1019) guards.
-            if (refreshData.messages && shouldProcess() && !transcriptLoadingRef.current) {
-              setHistoryTranscript(refreshData.messages);
-              setTranscriptOverlayMessages([]);
-              setOverlayInsertPoint(null);
+            return shouldProcess() && !transcriptLoadingRef.current;
+          },
+          onCommitted: (merged) => {
+            setTranscriptOverlayMessages([]);
+            setOverlayInsertPoint(null);
 
-              // TTS: speak the last chat bubble (the same turn grouping the
-              // transcript renders); chimes instead when there's nothing to say
-              // or speech fails, since the chime deferred to it.
-              ttsAnnounce(() => lastClaudeBubble(refreshData.messages as SpeakableMsg[]));
-            }
-          })
-          .catch(() => {});
+            // TTS: speak the last chat bubble (the same turn grouping the
+            // transcript renders); chimes instead when there's nothing to say
+            // or speech fails, since the chime deferred to it. Announced from
+            // the MERGED suffix (plus the plan bubble), never the response
+            // alone, which is only the unsettled tail.
+            const withPlan = insertPlan<DisplayMsg>(merged.messages, merged.plan, merged.plan ? planMessage(merged.plan) : null);
+            ttsAnnounce(() => lastClaudeBubble(withPlan as SpeakableMsg[]));
+          },
+        });
       }
     };
 
@@ -880,14 +1472,7 @@ export function useSessionStream({
         if (!envelopeProjected) return;
       }
 
-      fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-        .then(res => res.json())
-        .then(data => {
-          if (data.messages && shouldProcess()) {
-            setHistoryTranscript(data.messages);
-          }
-        })
-        .catch(() => {});
+      void refreshTail(mySessionId, myProject, { canCommit: shouldProcess });
     };
 
     // Fallback health poll: if SSE drops or a session:health event is lost,
@@ -949,17 +1534,16 @@ export function useSessionStream({
           uiLog('warn', 'chat.healthPoll', 'teardown after 2 consecutive false', { sessionId: mySessionId });
           setTranscriptLoading(false);
           setTranscriptStreaming('');
-          fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-            .then(res => res.json())
-            .then(refreshData => {
-              // Re-check loading: a real session:health event may have re-lit the
+          void refreshTail(mySessionId, myProject, {
+            // Re-check loading: a real session:health event may have re-lit the
               // dots via the latch-break (:997) between this teardown and the refetch
               // resolving. If so the turn is live — let the live path own the
               // transcript instead of clobbering it here (mirrors the SSE completion
               // refetch guard at :1050). This IS a genuine improvement over the old
-              // bare-shouldProcess() commit and is kept.
-              if (refreshData.messages && shouldProcess() && !transcriptLoadingRef.current) {
-                // Commit RAW. This poll teardown is the safety net for a GENUINE
+            // bare-shouldProcess() commit and is kept.
+            canCommit: () => shouldProcess() && !transcriptLoadingRef.current,
+            onCommitted: () => {
+                // Commit RAW (refreshTail never strips). This poll teardown is the safety net for a GENUINE
                 // completion whose SSE idle event was missed, so the on-disk messages
                 // ARE the final answer — stripping on the turn's startedAt would delete
                 // it, and the transcript-updated restore rides the same (dead) SSE that
@@ -968,12 +1552,10 @@ export function useSessionStream({
                 // renders the single liveness projection and strips on
                 // `liveness.startedAt` (null when idle) — see
                 // docs/design-liveness-single-source-of-truth.md, step 2.
-                setHistoryTranscript(refreshData.messages);
                 setTranscriptOverlayMessages([]);
                 setOverlayInsertPoint(null);
-              }
-            })
-            .catch(() => {});
+            },
+          });
         })
         .catch(() => {});
     }, 15_000);
@@ -997,7 +1579,7 @@ export function useSessionStream({
   }, [
     viewingTranscriptId, historyTranscriptProject, sdkSessionsEnabled,
     applyLiveness, activeSessionRef, applyAskFromBuffer, openCliAsk, parkAsk, clearAsk,
-    raiseLimit, setCurrentModel, ttsAnnounce,
+    raiseLimit, setCurrentModel, ttsAnnounce, refreshTail, setHistoryTranscript,
   ]);
 
   // The catch-up below must use the CURRENT applyAskFromBuffer without re-running
@@ -1010,8 +1592,18 @@ export function useSessionStream({
   // --- Catch-up when tab becomes visible again ---
   // SSE events were skipped while hidden; re-fetch stream buffer + transcript
   // to sync state with what happened while the user was on another tab.
+  //
+  // Only on an actual hidden→visible TRANSITION (§4.6). It used to run on every
+  // viewingTranscriptId change too, which made it the third /api/stream-buffer
+  // fetch of every open — the open's restore already covers that case.
+  const wasActiveRef = useRef(isActive);
+  const refreshTailNow = useEffectEvent(
+    (...args: Parameters<typeof refreshTail>) => refreshTail(...args),
+  );
   useEffect(() => {
-    if (!isActive || !viewingTranscriptId || !historyTranscriptProject) return;
+    const becameActive = isActive && !wasActiveRef.current;
+    wasActiveRef.current = isActive;
+    if (!becameActive || !viewingTranscriptId || !historyTranscriptProject) return;
 
     const mySessionId = viewingTranscriptId;
     const myProject = historyTranscriptProject;
@@ -1043,16 +1635,13 @@ export function useSessionStream({
           // Processing completed while we were hidden — refresh transcript
           setTranscriptLoading(false);
           setTranscriptStreaming('');
-          fetch(`/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`)
-            .then(res => res.json())
-            .then(refreshData => {
-              if (refreshData.messages && activeSessionRef.current === mySessionId) {
-                setHistoryTranscript(refreshData.messages);
-                setTranscriptOverlayMessages([]);
-                setOverlayInsertPoint(null);
-              }
-            })
-            .catch(() => {});
+          void refreshTailNow(mySessionId, myProject, {
+            canCommit: () => activeSessionRef.current === mySessionId,
+            onCommitted: () => {
+              setTranscriptOverlayMessages([]);
+              setOverlayInsertPoint(null);
+            },
+          });
         }
       })
       .catch(() => {});
@@ -1062,13 +1651,15 @@ export function useSessionStream({
     // Save current composer draft (text + attachments) before switching
     drafts.stash(viewingTranscriptId);
 
+    snapshotViewedSession();
     const newId = generateUUID();
     // Go directly to transcript view for a new empty session. select() updates
     // activeSessionRef synchronously so any in-flight handler's isStillActive()
     // returns false.
     viewed.select(newId, path);
+    // Clears the transcript and its paging state (§6 row 10).
+    beginViewing(newId, path);
 
-    setHistoryTranscript([]);
     setTranscriptOverlayMessages([]);
     setOverlayInsertPoint(null);
     setTranscriptStreaming('');
@@ -1110,12 +1701,14 @@ export function useSessionStream({
   };
 
   const restorePendingSession = (pending: { sessionId: string; project: string; title: string }) => {
+    snapshotViewedSession();
     // Save current composer draft (text + attachments) before switching
     drafts.stash(viewingTranscriptId);
 
     viewed.select(pending.sessionId, pending.project);
+    // Clears the transcript and its paging state (§6 row 10).
+    beginViewing(pending.sessionId, pending.project);
 
-    setHistoryTranscript([]);
     setTranscriptOverlayMessages([]);
     setOverlayInsertPoint(null);
     setTranscriptStreaming('');
@@ -1224,7 +1817,9 @@ export function useSessionStream({
     setSessionError(null);
     setSubmitStartTime(Date.now());
     setSubmitEndTime(null);
-    setTimeout(() => scrollTranscriptToBottom(), 50);
+    // Sending is a user action: always go to the bottom and re-pin (§4.5).
+    pinnedRef.current = true;
+    setTimeout(() => scrollTranscriptToBottom('smooth'), 50);
     uiLog('info', 'chat.send', 'submit', { sessionId: mySessionId, data: { promptChars: userMessage.length } });
 
     // Undo the optimistic in-flight UI when a send doesn't actually start — the
@@ -1324,10 +1919,15 @@ export function useSessionStream({
     const { turnIndex, fullMessage } = rewindInfo;
 
     // Immediately truncate the UI: remove all messages from the rewind point
-    // onward. turnIndex counts TURNS (what the rewind button + server use), and
-    // an AskUserQuestion answer is a user-role message that does NOT start a
-    // turn — so it must be skipped, else an earlier turn is cut off too.
-    const cutIdx = findRewindCutIndex(historyTranscript, turnIndex);
+    // onward. Located by IDENTITY — the clicked user message's uuid, else its
+    // seq — in the loaded suffix (§5.8). The positional count is only a
+    // fallback for a fully loaded transcript without either: turnIndex counts
+    // TURNS, and an AskUserQuestion answer is a user-role message that does NOT
+    // start a turn, so findRewindCutIndex skips those.
+    let cutIdx = findRewindCut(transcriptRef.current.messages, { uuid: rewindInfo.uuid, seq: rewindInfo.seq });
+    if (cutIdx < 0 && transcriptRef.current.loadedFrom === 0 && !rewindInfo.uuid && rewindInfo.seq == null) {
+      cutIdx = findRewindCutIndex(transcriptRef.current.messages, turnIndex);
+    }
     if (cutIdx >= 0) {
       setHistoryTranscript(prev => prev.slice(0, cutIdx));
     }
@@ -1396,6 +1996,9 @@ export function useSessionStream({
         body: JSON.stringify({
           sessionId: mySessionId,
           project: myProject,
+          // The server cuts at the JSONL entry with this uuid; turnIndex is
+          // only its fallback when there is none.
+          ...(rewindInfo.uuid ? { uuid: rewindInfo.uuid } : {}),
           turnIndex,
           removeLastHistoryEntry: mode === 'both',
         }),
@@ -1403,17 +2006,17 @@ export function useSessionStream({
 
       if (!res.ok) throw new Error(`Rewind failed: ${res.status}`);
 
-      // Step 3: Reload transcript from the truncated JSONL
-      const refreshRes = await fetch(
-        `/api/transcript?sessionId=${encodeURIComponent(mySessionId)}&project=${encodeURIComponent(myProject)}`
-      );
-      if (refreshRes.ok) {
-        const refreshData = await refreshRes.json();
-        if (refreshData.messages) {
-          setHistoryTranscript(refreshData.messages);
-          setTranscriptOverlayMessages([]);
-          setOverlayInsertPoint(null);
-        }
+      // Step 3: Reload transcript from the truncated JSONL. The truncation
+      // changed the generation, so this is a fresh tail page (applyTail),
+      // landing at the bottom.
+      const reqNo = ++transcriptReqSeqRef.current;
+      const refreshData = await fetchTailPage(mySessionId, myProject);
+      if (refreshData && activeSessionRef.current === mySessionId && reqNo >= lastAppliedReqRef.current) {
+        lastAppliedReqRef.current = reqNo;
+        openScrollPendingRef.current = true;
+        commitTranscript(applyTail(refreshData), { replace: true });
+        setTranscriptOverlayMessages([]);
+        setOverlayInsertPoint(null);
       }
 
       // Pre-fill the editor with the rewound message
@@ -1470,9 +2073,11 @@ export function useSessionStream({
   };
 
   const handleSessionArchived = (sessionId: string) => {
+    dropCachedTranscript(sessionId);
     if (viewingTranscriptId === sessionId) {
       viewed.clear();
-      setHistoryTranscript([]);
+      openedRef.current = { sessionId: null, project: null };
+      resetTranscript();
       setTranscriptOverlayMessages([]);
       setTranscriptStreaming('');
       setTranscriptLoading(false);
@@ -1504,9 +2109,22 @@ export function useSessionStream({
   };
 
   return {
-    // Transcript
-    historyTranscript,
+    // Transcript (the loaded suffix, with the plan bubble in place)
+    historyTranscript: transcriptWithPlan,
     historyTranscriptLoading,
+    // Paging (docs/ticket-chat-transcript-pagination.md)
+    paging: {
+      hasMore: transcript.hasMore,
+      loadedFrom: transcript.loadedFrom,
+      firstTurnOrdinal: transcript.firstTurnOrdinal,
+      loadingOlder,
+      olderError,
+      loaded: transcript.gen !== '',
+    },
+    loadOlder,
+    retryOlder,
+    isShowing,
+    ensureSeqLoaded,
     transcriptOverlayMessages,
     overlayInsertPoint,
     transcriptPartial,
@@ -1536,6 +2154,10 @@ export function useSessionStream({
     // Scroll anchors for the conversation pane
     transcriptEndRef,
     lastAssistantRef,
+    setScrollerEl,
+    setContentEl,
+    showNewMessages,
+    jumpToBottom: scrollTranscriptToBottom,
     // Actions
     openSession: fetchTranscript,
     startNewSession: createNewSession,

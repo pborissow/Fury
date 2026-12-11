@@ -36,8 +36,11 @@ function corpus(): { name: string; content: string }[] {
   return out;
 }
 
+// Fields added after the pre-refactor parser: resumePoint (§6.2) and
+// planWriteTimestamp (exposed for the /api/transcript page cache,
+// docs/ticket-chat-transcript-pagination.md §4.2).
 const strip = (r: ReturnType<typeof parseTranscriptJsonl>) => {
-  const { resumePoint: _rp, ...rest } = r;
+  const { resumePoint: _rp, planWriteTimestamp: _pw, ...rest } = r;
   return rest;
 };
 

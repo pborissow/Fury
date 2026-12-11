@@ -1,24 +1,16 @@
 'use client';
 
-import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import { memo, useMemo, useState } from 'react';
 import { RotateCcw, Volume2, VolumeX, Loader2, ImageOff } from 'lucide-react';
 import ChatBubble from '@/components/ChatBubble';
-import CopyableCodeBlock from '@/components/CopyableCodeBlock';
 import ImageViewerDialog from '@/components/ImageViewerDialog';
+import MarkdownBody from '@/components/chat/MarkdownBody';
 import type { TranscriptMsg, TranscriptImagePart } from '@/lib/types';
-import { groupTurns } from '@/lib/transcriptTurns';
+import { groupTurns, type Turn } from '@/lib/transcriptTurns';
 
-const ExternalLink = ({ node: _node, ...props }: any) => (
-  <a {...props} target="_blank" rel="noopener noreferrer" />
-);
-
-const assistantMarkdownComponents = {
-  pre: CopyableCodeBlock,
-  a: ExternalLink,
-};
+/** A rendered message: loaded ones carry their absolute `seq`; the plan bubble
+ *  and optimistic overlay messages don't. */
+type RenderMsg = TranscriptMsg & { seq?: number };
 
 /**
  * One attached image in a transcript bubble. Renders inline (dataUrl), from the
@@ -112,14 +104,26 @@ function ImageParts({ images, sessionId, onOpen }: {
   );
 }
 
+export interface RewindInfo {
+  /** Absolute turn ordinal (firstTurnOrdinal + position in the loaded turns). */
+  turnIndex: number;
+  userMessage: string;
+  fullMessage: string;
+  timestamp: string;
+  uuid?: string;
+  seq?: number;
+}
+
 interface TranscriptRendererProps {
-  historyTranscript: TranscriptMsg[];
+  historyTranscript: RenderMsg[];
   transcriptOverlayMessages: { role: 'user' | 'assistant'; content: string; images?: TranscriptImagePart[] }[];
   overlayInsertPoint: number | null;
   /** Session in view — used to build /api/images/<sessionId>/<hash> URLs. */
   sessionId?: string;
   transcriptLoading: boolean;
-  onRewindConfirm: (info: { turnIndex: number; userMessage: string; fullMessage: string; timestamp: string; uuid?: string }) => void;
+  /** Turns before the first loaded one (paged transcripts): makes turn ordinals absolute. */
+  firstTurnOrdinal?: number;
+  onRewindConfirm: (info: RewindInfo) => void;
   onIntermediaryView: (messages: TranscriptMsg[]) => void;
   ttsEnabled?: boolean;
   ttsPlaying?: 'loading' | 'playing' | 'paused' | 'idle';
@@ -128,11 +132,182 @@ interface TranscriptRendererProps {
   lastAssistantRef?: React.RefObject<HTMLDivElement | null>;
 }
 
+/**
+ * A stable React key for a turn: the user message's uuid, else the seq of its
+ * first message — never its position, which shifts when older pages prepend.
+ */
+function turnKey(turn: Turn<RenderMsg>, i: number): string {
+  if (turn.user?.uuid) return turn.user.uuid;
+  const first = turn.user ?? turn.intermediaries[0] ?? turn.assistant;
+  if (first?.seq != null) return `seq-${first.seq}`;
+  return `pos-${i}`;
+}
+
+interface TurnViewProps {
+  turn: Turn<RenderMsg>;
+  turnKey: string;
+  /** Absolute turn ordinal (rewind numbering, test ids). */
+  ordinal: number;
+  showRewind: boolean;
+  isLastAssistant: boolean;
+  sessionId?: string;
+  /** Only for the last assistant turn (undefined elsewhere), so a TTS state
+   *  change re-renders one turn, not all of them. */
+  ttsEnabled?: boolean;
+  ttsPlaying?: TranscriptRendererProps['ttsPlaying'];
+  onTtsToggle?: () => void;
+  onTtsCancel?: () => void;
+  lastAssistantRef?: React.RefObject<HTMLDivElement | null>;
+  onRewindConfirm: TranscriptRendererProps['onRewindConfirm'];
+  onIntermediaryView: TranscriptRendererProps['onIntermediaryView'];
+  onImageOpen: (target: ImageViewerTarget) => void;
+}
+
+function sameElements<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Re-render a turn only when what it shows changed: its messages (by object
+ * identity — refreshes reuse unchanged objects, see reconcileMessages), its
+ * flags, or — for the last assistant turn only — the TTS state. Callbacks must
+ * be referentially stable (they are compared too).
+ */
+function sameTurnProps(a: TurnViewProps, b: TurnViewProps): boolean {
+  return a.turn.user === b.turn.user
+    && a.turn.assistant === b.turn.assistant
+    && sameElements(a.turn.intermediaries, b.turn.intermediaries)
+    && a.turnKey === b.turnKey
+    && a.ordinal === b.ordinal
+    && a.showRewind === b.showRewind
+    && a.isLastAssistant === b.isLastAssistant
+    && a.sessionId === b.sessionId
+    && a.ttsEnabled === b.ttsEnabled
+    && a.ttsPlaying === b.ttsPlaying
+    && a.onTtsToggle === b.onTtsToggle
+    && a.onTtsCancel === b.onTtsCancel
+    && a.lastAssistantRef === b.lastAssistantRef
+    && a.onRewindConfirm === b.onRewindConfirm
+    && a.onIntermediaryView === b.onIntermediaryView
+    && a.onImageOpen === b.onImageOpen;
+}
+
+const TurnView = memo(function TurnView({
+  turn, turnKey: key, ordinal, showRewind, isLastAssistant, sessionId,
+  ttsEnabled, ttsPlaying, onTtsToggle, onTtsCancel, lastAssistantRef,
+  onRewindConfirm, onIntermediaryView, onImageOpen,
+}: TurnViewProps) {
+  // The "+N intermediary" chip. Normally lives on the Claude bubble, but a
+  // text-less question turn has no Claude bubble — there we anchor it to the You
+  // bubble so the user's answer stays reachable instead of vanishing.
+  const intermediaryChip = (intermediaries: TranscriptMsg[]) => (
+    <span
+      className="text-[10px] text-muted-foreground bg-background border border-border rounded px-1.5 py-0.5 cursor-pointer hover:border-ring hover:text-foreground transition-colors"
+      onClick={() => onIntermediaryView(intermediaries)}
+    >
+      +{intermediaries.length} intermediary
+    </span>
+  );
+  // data-msg-index is the message's ABSOLUTE index (seq) — what Search deep
+  // links carry. The plan bubble and the optimistic (overlay) prompt have no
+  // seq, so they get no index: a position in the loaded array would read as a
+  // seq and could match a deep link to a different message.
+  const userIndex = turn.user?.seq;
+  const assistantIndex = turn.assistant?.seq;
+
+  return (
+    <div className="space-y-3" data-turn-key={key}>
+      {turn.user && (
+        <div className="flex justify-end items-center group/rewind" data-msg-index={userIndex} data-anchor-key={`${key}:u`}>
+          {showRewind && (
+            <button
+              data-testid={`rewind-turn-${ordinal}`}
+              onClick={() => onRewindConfirm({
+                turnIndex: ordinal,
+                userMessage: turn.user!.content.length > 80
+                  ? turn.user!.content.substring(0, 80) + '...'
+                  : turn.user!.content,
+                fullMessage: turn.user!.content,
+                timestamp: turn.user!.timestamp,
+                uuid: turn.user!.uuid,
+                seq: turn.user!.seq,
+              })}
+              className="opacity-0 group-hover/rewind:opacity-100 transition-opacity mr-2 p-1 rounded hover:bg-muted"
+              title="Rewind to before this message"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
+            </button>
+          )}
+          <ChatBubble
+            label="You"
+            className="max-w-[85%] rounded-lg pl-4 pr-2 py-2 border bg-bubble-user text-bubble-user-foreground border-bubble-user-border"
+            rawContent={turn.user.content}
+            isMarkdown
+            // A text-less question turn has no Claude bubble to carry the chip;
+            // surface it here so the answer is still reachable.
+            headerExtra={!turn.assistant && turn.intermediaries.length > 0 ? intermediaryChip(turn.intermediaries) : undefined}
+          >
+            {turn.user.content && (
+              <div className="prose-chat prose-invert max-w-none">
+                <MarkdownBody content={turn.user.content} variant="user" />
+              </div>
+            )}
+            <ImageParts images={turn.user.images} sessionId={sessionId} onOpen={onImageOpen} />
+          </ChatBubble>
+        </div>
+      )}
+      {turn.assistant && (
+        <div className="flex justify-start" data-testid="claude-turn" data-msg-index={assistantIndex} data-anchor-key={`${key}:a`} ref={isLastAssistant ? lastAssistantRef : undefined}>
+          <ChatBubble
+            label="Claude"
+            className="max-w-[85%] rounded-lg pl-4 pr-2 py-2 border bg-elevated text-foreground border-border transition-colors"
+            rawContent={turn.assistant.content}
+            isMarkdown
+            headerExtra={<>
+              {ttsEnabled && isLastAssistant && (
+                ttsPlaying === 'loading' ? (
+                  <button
+                    onClick={onTtsCancel}
+                    className="text-muted-foreground hover:text-foreground transition-colors"
+                    title="Cancel audio generation"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={onTtsToggle}
+                    className="text-muted-foreground hover:text-foreground transition-colors"
+                    title={ttsPlaying === 'playing' ? 'Stop audio' : 'Play audio'}
+                  >
+                    {ttsPlaying === 'playing'
+                      ? <Volume2 className="h-3.5 w-3.5" />
+                      : <VolumeX className="h-3.5 w-3.5" />
+                    }
+                  </button>
+                )
+              )}
+              {turn.intermediaries.length > 0 && intermediaryChip(turn.intermediaries)}
+            </>}
+          >
+            <div className="prose-chat max-w-none">
+              <MarkdownBody content={turn.assistant.content} variant="assistant" />
+            </div>
+          </ChatBubble>
+        </div>
+      )}
+    </div>
+  );
+}, sameTurnProps);
+
 export default function TranscriptRenderer({
   historyTranscript,
   transcriptOverlayMessages,
   overlayInsertPoint,
   transcriptLoading,
+  firstTurnOrdinal = 0,
   onRewindConfirm,
   onIntermediaryView,
   ttsEnabled,
@@ -147,25 +322,29 @@ export default function TranscriptRenderer({
   // set) and which one was clicked.
   const [viewerTarget, setViewerTarget] = useState<ImageViewerTarget | null>(null);
 
-  // Merge overlay messages into transcript at the correct chronological position
-  const overlayAsTranscript: TranscriptMsg[] = transcriptOverlayMessages.map(m => ({
-    role: m.role, content: m.content, timestamp: '', images: m.images,
-  }));
-  let allMessages: TranscriptMsg[];
-  if (overlayInsertPoint != null && overlayAsTranscript.length > 0) {
-    allMessages = [
-      ...historyTranscript.slice(0, overlayInsertPoint),
-      ...overlayAsTranscript,
-      ...historyTranscript.slice(overlayInsertPoint),
-    ];
-  } else {
-    allMessages = [...historyTranscript, ...overlayAsTranscript];
-  }
-
-  // Group the flat list into turns (user prompt + final assistant reply +
-  // intermediaries). See lib/transcriptTurns for the askAnswer + assistant-null
-  // handling; kept pure there so it's unit-testable.
-  const turns = groupTurns(allMessages);
+  // Merge overlay messages into transcript at the correct chronological
+  // position, then group the flat list into turns (user prompt + final
+  // assistant reply + intermediaries). See lib/transcriptTurns for the
+  // askAnswer + assistant-null handling; kept pure there so it's unit-testable.
+  // Memoized: an unrelated re-render must not regroup.
+  const turns = useMemo(() => {
+    const overlayAsTranscript: RenderMsg[] = transcriptOverlayMessages.map(m => ({
+      role: m.role, content: m.content, timestamp: '', images: m.images,
+    }));
+    let allMessages: RenderMsg[];
+    if (overlayInsertPoint != null && overlayAsTranscript.length > 0) {
+      allMessages = [
+        ...historyTranscript.slice(0, overlayInsertPoint),
+        ...overlayAsTranscript,
+        ...historyTranscript.slice(overlayInsertPoint),
+      ];
+    } else if (overlayAsTranscript.length > 0) {
+      allMessages = [...historyTranscript, ...overlayAsTranscript];
+    } else {
+      allMessages = historyTranscript;
+    }
+    return groupTurns(allMessages);
+  }, [historyTranscript, transcriptOverlayMessages, overlayInsertPoint]);
 
   // Find the last turn that has an assistant response (for TTS button placement)
   let lastAssistantTurnIndex = -1;
@@ -173,113 +352,33 @@ export default function TranscriptRenderer({
     if (turns[i].assistant) { lastAssistantTurnIndex = i; break; }
   }
 
-  // The "+N intermediary" chip. Normally lives on the Claude bubble, but a
-  // text-less question turn has no Claude bubble — there we anchor it to the You
-  // bubble so the user's answer stays reachable instead of vanishing.
-  const intermediaryChip = (intermediaries: TranscriptMsg[]) => (
-    <span
-      className="text-[10px] text-muted-foreground bg-background border border-border rounded px-1.5 py-0.5 cursor-pointer hover:border-ring hover:text-foreground transition-colors"
-      onClick={() => onIntermediaryView(intermediaries)}
-    >
-      +{intermediaries.length} intermediary
-    </span>
-  );
-
   return (
     <>
-      {turns.map((turn, i) => (
-        <div key={`turn-${i}`} className="space-y-3">
-          {turn.user && (
-            <div className="flex justify-end items-center group/rewind" data-msg-index={turn.userIndex ?? undefined}>
-              {i > 0 && !transcriptLoading && (
-                <button
-                  data-testid={`rewind-turn-${i}`}
-                  onClick={() => onRewindConfirm({
-                    turnIndex: i,
-                    userMessage: turn.user!.content.length > 80
-                      ? turn.user!.content.substring(0, 80) + '...'
-                      : turn.user!.content,
-                    fullMessage: turn.user!.content,
-                    timestamp: turn.user!.timestamp,
-                    uuid: turn.user!.uuid,
-                  })}
-                  className="opacity-0 group-hover/rewind:opacity-100 transition-opacity mr-2 p-1 rounded hover:bg-muted"
-                  title="Rewind to before this message"
-                >
-                  <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
-                </button>
-              )}
-              <ChatBubble
-                label="You"
-                className="max-w-[85%] rounded-lg pl-4 pr-2 py-2 border bg-bubble-user text-bubble-user-foreground border-bubble-user-border"
-                rawContent={turn.user.content}
-                isMarkdown
-                // A text-less question turn has no Claude bubble to carry the chip;
-                // surface it here so the answer is still reachable.
-                headerExtra={!turn.assistant && turn.intermediaries.length > 0 ? intermediaryChip(turn.intermediaries) : undefined}
-              >
-                {turn.user.content && (
-                  <div className="prose-chat prose-invert max-w-none">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      rehypePlugins={[[rehypeHighlight, { detect: true }]]}
-                      components={{ pre: CopyableCodeBlock }}
-                    >
-                      {turn.user.content}
-                    </ReactMarkdown>
-                  </div>
-                )}
-                <ImageParts images={turn.user.images} sessionId={sessionId} onOpen={setViewerTarget} />
-              </ChatBubble>
-            </div>
-          )}
-          {turn.assistant && (
-            <div className="flex justify-start" data-testid="claude-turn" data-msg-index={turn.assistantIndex ?? undefined} ref={i === lastAssistantTurnIndex ? lastAssistantRef : undefined}>
-              <ChatBubble
-                label="Claude"
-                className="max-w-[85%] rounded-lg pl-4 pr-2 py-2 border bg-elevated text-foreground border-border transition-colors"
-                rawContent={turn.assistant.content}
-                isMarkdown
-                headerExtra={<>
-                  {ttsEnabled && i === lastAssistantTurnIndex && (
-                    ttsPlaying === 'loading' ? (
-                      <button
-                        onClick={onTtsCancel}
-                        className="text-muted-foreground hover:text-foreground transition-colors"
-                        title="Cancel audio generation"
-                      >
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      </button>
-                    ) : (
-                      <button
-                        onClick={onTtsToggle}
-                        className="text-muted-foreground hover:text-foreground transition-colors"
-                        title={ttsPlaying === 'playing' ? 'Stop audio' : 'Play audio'}
-                      >
-                        {ttsPlaying === 'playing'
-                          ? <Volume2 className="h-3.5 w-3.5" />
-                          : <VolumeX className="h-3.5 w-3.5" />
-                        }
-                      </button>
-                    )
-                  )}
-                  {turn.intermediaries.length > 0 && intermediaryChip(turn.intermediaries)}
-                </>}
-              >
-                <div className="prose-chat max-w-none">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    rehypePlugins={[[rehypeHighlight, { detect: true }]]}
-                    components={assistantMarkdownComponents}
-                  >
-                    {turn.assistant.content}
-                  </ReactMarkdown>
-                </div>
-              </ChatBubble>
-            </div>
-          )}
-        </div>
-      ))}
+      {turns.map((turn, i) => {
+        const key = turnKey(turn, i);
+        const ordinal = firstTurnOrdinal + i;
+        const isLastAssistant = i === lastAssistantTurnIndex;
+        return (
+          <TurnView
+            key={key}
+            turn={turn}
+            turnKey={key}
+            ordinal={ordinal}
+            // No rewind on the session's first turn (absolute, not loaded-first).
+            showRewind={ordinal > 0 && !transcriptLoading}
+            isLastAssistant={isLastAssistant}
+            sessionId={sessionId}
+            ttsEnabled={isLastAssistant ? ttsEnabled : undefined}
+            ttsPlaying={isLastAssistant ? ttsPlaying : undefined}
+            onTtsToggle={isLastAssistant ? onTtsToggle : undefined}
+            onTtsCancel={isLastAssistant ? onTtsCancel : undefined}
+            lastAssistantRef={isLastAssistant ? lastAssistantRef : undefined}
+            onRewindConfirm={onRewindConfirm}
+            onIntermediaryView={onIntermediaryView}
+            onImageOpen={setViewerTarget}
+          />
+        );
+      })}
       <ImageViewerDialog
         images={viewerTarget?.sources ?? null}
         initialIndex={viewerTarget?.index ?? 0}

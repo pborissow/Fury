@@ -1,11 +1,8 @@
 'use client';
 
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
 import Dialog from '@/components/Dialog';
 import ChatBubble from '@/components/ChatBubble';
-import CopyableCodeBlock from '@/components/CopyableCodeBlock';
+import MarkdownBody from '@/components/chat/MarkdownBody';
 import type { TranscriptMsg } from '@/lib/types';
 
 interface IntermediaryMessagesDialogProps {
@@ -49,13 +46,7 @@ export default function IntermediaryMessagesDialog({ messages, onClose }: Interm
                 isMarkdown
               >
                 <div className={`prose-chat max-w-none${isUser ? ' prose-invert' : ''}`}>
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    rehypePlugins={[[rehypeHighlight, { detect: true }]]}
-                    components={{ pre: CopyableCodeBlock }}
-                  >
-                    {msg.content}
-                  </ReactMarkdown>
+                  <MarkdownBody content={msg.content} variant="user" />
                 </div>
               </ChatBubble>
             </div>

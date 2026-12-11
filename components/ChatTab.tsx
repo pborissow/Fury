@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import type { RichTextEditorHandle } from '@/components/RichTextEditor';
 import Composer from '@/components/composer/Composer';
 import { useComposerAttachments } from '@/components/composer/useComposerAttachments';
@@ -156,7 +156,25 @@ export default function ChatTab({
     transcriptStreaming, transcriptLoading, backgroundWorking, live, livenessDotsEnabled, streamEvents,
     submitStartTime, submitEndTime, isStuck, stuckReason, sessionError, mcpFailedServers, takeoverConfirm,
     sessionActivity, liveContext, pendingNewSessions, transcriptEndRef, lastAssistantRef,
+    paging, setScrollerEl, setContentEl, showNewMessages,
   } = stream;
+
+  // Stable callbacks for the transcript: the memoized turns compare them by
+  // identity, so an inline arrow here would re-render every turn on every
+  // ChatTab render (docs/ticket-chat-transcript-pagination.md §4.1). They read
+  // the latest values through refs.
+  const latest = useRef({ stream, tts, historyTranscript });
+  useEffect(() => {
+    latest.current = { stream, tts, historyTranscript };
+  });
+  const onTtsToggle = useCallback(
+    () => latest.current.tts.toggle(() => lastClaudeBubble(latest.current.historyTranscript)),
+    [],
+  );
+  const onTtsCancel = useCallback(() => latest.current.tts.cleanup(), []);
+  const onLoadOlder = useCallback(() => { void latest.current.stream.loadOlder(); }, []);
+  const onRetryOlder = useCallback(() => latest.current.stream.retryOlder(), []);
+  const onJumpToBottom = useCallback(() => latest.current.stream.jumpToBottom('smooth'), []);
 
   // New Session wizard: directory → model → create.
   const wizard = useNewSessionWizard({
@@ -213,7 +231,7 @@ export default function ChatTab({
     showPane('conversation');
     void ensureSessionLoaded(sessionId);
     return stream.openSession(sessionId, project);
-  });
+  }, (seq) => stream.ensureSeqLoaded(seq));
 
   // --- Phone: automatic navigation + header status ---
 
@@ -325,7 +343,17 @@ export default function ChatTab({
       isLoadingMoreHistory={isLoadingMoreHistory}
       onLoadMoreHistory={loadMoreHistory}
       reveal={openSessionRequest ? { sessionId: openSessionRequest.sessionId, nonce: openSessionRequest.nonce } : null}
-      onSelectSession={(sessionId, project) => { showPane('conversation'); return stream.openSession(sessionId, project); }}
+      onSelectSession={(sessionId, project) => {
+        showPane('conversation');
+        // Already on screen (loaded, or its open in progress): nothing to load.
+        // Re-opening would reset the transcript, re-fetch it and jump the
+        // scroll position. Checked on refs set synchronously, so a fast
+        // double-click is caught too. An open that FAILED doesn't count —
+        // clicking again is how the user retries it. The phone still
+        // navigates to the conversation above.
+        if (stream.isShowing(sessionId)) return;
+        return stream.openSession(sessionId, project);
+      }}
       onRestorePending={(...args) => { showPane('conversation'); return stream.restorePending(...args); }}
       onLabelEdit={(sessionId, currentLabel) => setLabelEdit({ sessionId, currentLabel })}
       onArchiveConfirm={setArchiveConfirm}
@@ -406,13 +434,26 @@ export default function ChatTab({
         overlayInsertPoint: envelopeUserEcho ? null : overlayInsertPoint,
         sessionId: viewingTranscriptId ?? undefined,
         transcriptLoading,
+        firstTurnOrdinal: paging.firstTurnOrdinal,
         onRewindConfirm: setRewindConfirm,
         onIntermediaryView: setIntermediaryMessages,
         lastAssistantRef,
         ttsEnabled,
         ttsPlaying: tts.playing,
-        onTtsToggle: () => tts.toggle(() => lastClaudeBubble(historyTranscript)),
-        onTtsCancel: () => tts.cleanup(),
+        onTtsToggle,
+        onTtsCancel,
+      }}
+      paging={{
+        hasMore: paging.hasMore,
+        loadingOlder: paging.loadingOlder,
+        olderError: paging.olderError,
+        onRetryOlder,
+        loaded: paging.loaded,
+        onLoadOlder,
+        onScrollerEl: setScrollerEl,
+        onContentEl: setContentEl,
+        showNewMessages,
+        onJumpToBottom,
       }}
       activity={{
         // SSOT dots (step 2b): when opted in and the projection has

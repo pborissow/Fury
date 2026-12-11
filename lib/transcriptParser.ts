@@ -320,6 +320,11 @@ export interface ParseOptions {
   firstLineIndex?: number;
   /** Absolute message index the first emitted message will have. */
   firstMsgIndex?: number;
+  /** Plan-mode slug already seen BEFORE `lines[0]` (the server page cache's
+   *  incremental parse, docs/ticket-chat-transcript-pagination.md §4.2). Lets a
+   *  range parse detect the plan-file write when the slug appeared earlier.
+   *  The archive never passes it. */
+  planSlug?: string | null;
 }
 
 /**
@@ -343,6 +348,9 @@ export interface ParsedTranscript {
   planSlug: string | null;
   /** Index into messages[] after which the plan bubble should be inserted */
   planInsertAfter: number | null;
+  /** Timestamp of the first Write to ~/.claude/plans/ (after the slug was seen),
+   *  or null. planInsertAfter is derived from it (see planAnchorIndex). */
+  planWriteTimestamp: string | null;
   /** Number of context compaction events in the session */
   numCompactions: number;
   /** Input from the most recent AskUserQuestion tool_use that has not yet
@@ -379,6 +387,24 @@ export interface ParsedTranscript {
 }
 
 /**
+ * Index into `messages` after which the plan bubble belongs: the last assistant
+ * message (or AskUserQuestion answer) at or before the plan Write. Null when
+ * there is none. Exported for the server page cache, which re-derives it over
+ * messages merged from an incremental parse.
+ */
+export function planAnchorIndex(
+  messages: readonly Pick<TranscriptMessage, 'role' | 'timestamp' | 'askQuestion' | 'askAnswer'>[],
+  planWriteTimestamp: string,
+): number | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const anchor = (m.role === 'assistant' && !m.askQuestion) || m.askAnswer;
+    if (anchor && m.timestamp <= planWriteTimestamp) return i;
+  }
+  return null;
+}
+
+/**
  * The resumable parser (docs/ticket-transcript-rearchive-cost.md §6.2).
  *
  * `lines` are non-empty JSONL lines. With no options this is a full parse.
@@ -402,7 +428,7 @@ export function parseTranscript(lines: string[], opts?: ParseOptions): ParsedTra
   const rawLines = lines;
 
   let pendingAssistant: TranscriptMessage | null = null;
-  let planSlug: string | null = null;
+  let planSlug: string | null = opts?.planSlug ?? null;
   let planWriteTimestamp: string | null = null;
   let numCompactions = seed.numCompactions;
   // Prompt size of the most recent main-thread assistant call. See the
@@ -783,22 +809,12 @@ export function parseTranscript(lines: string[], opts?: ParseOptions): ParsedTra
   // skipped or the plan lands between question and answer. An answer row is a
   // valid anchor, though — it's in-turn, and a plan written after the user
   // answered belongs after that answer, not back before the question.
-  let planInsertAfter: number | null = null;
-  if (planSlug && planWriteTimestamp) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      const anchor = (m.role === 'assistant' && !m.askQuestion) || m.askAnswer;
-      if (anchor && m.timestamp <= planWriteTimestamp) {
-        planInsertAfter = i;
-        break;
-      }
-    }
-  }
+  const planInsertAfter = planSlug && planWriteTimestamp ? planAnchorIndex(messages, planWriteTimestamp) : null;
 
   let totalOutputTokens = seed.outputTokensSum;
   for (const v of outputTokensByMsgId.values()) totalOutputTokens += v;
 
   const usageEvents = Array.from(usageByMsgId.values());
 
-  return { messages, rawLines, rawEntries, planSlug, planInsertAfter, numCompactions, pendingAskUserQuestion, currentModel, totalOutputTokens, usageEvents, contextTokens, resumePoint };
+  return { messages, rawLines, rawEntries, planSlug, planInsertAfter, planWriteTimestamp, numCompactions, pendingAskUserQuestion, currentModel, totalOutputTokens, usageEvents, contextTokens, resumePoint };
 }

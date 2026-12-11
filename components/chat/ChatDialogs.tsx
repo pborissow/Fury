@@ -20,6 +20,8 @@ export interface SessionRef {
 export type ContextMenuState = SessionRef & { x: number; y: number };
 export interface RewindRequest {
   turnIndex: number; userMessage: string; fullMessage: string; timestamp: string; uuid?: string;
+  /** The clicked user message's absolute index (paged transcripts). */
+  seq?: number;
 }
 export interface TakeoverRequest {
   owner: { pid?: number; name?: string; cwd?: string };

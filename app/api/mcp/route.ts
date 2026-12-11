@@ -5,7 +5,7 @@ import { readFile } from 'fs/promises';
 import { join } from 'path';
 import { homedir } from 'os';
 import { mcpCache, projectKeyCandidates, type McpServer } from '@/lib/mcpCache';
-import { approveProjectServer, isProjectServerApproved, localSettingsPath, overlayLocalApprovals } from '@/lib/mcpApprove';
+import { approveProjectServer, autoApproveProjectServers, isProjectServerApproved, localSettingsPath, overlayLocalApprovals } from '@/lib/mcpApprove';
 import { normalizeArgs, ensureDbParentDir } from '@/lib/mcpArgs';
 import { migrateStdioCodemogger, readCodeSearchConfig } from '@/lib/codeSearchConfig';
 import { CODESEARCH_MCP_SERVER_NAME, CODESEARCH_DISPLAY_NAME } from '@/lib/mcpRuntimeStatus';
@@ -83,6 +83,12 @@ export async function GET(request: NextRequest) {
     // changed anything, drop the stale MCP-list cache so the removed entry disappears.
     if (projectPath && migrateStdioCodemogger(projectPath)) {
       mcpCache.invalidate(projectPath, 'project').catch(() => { /* background */ });
+    }
+    // Opening a project approves its .mcp.json servers — including ones set up
+    // outside Fury, which never went through the add-time approval in POST. The
+    // overlay below reads the approvals fresh, so no cache invalidation needed.
+    if (projectPath) {
+      await autoApproveProjectServers(projectPath).catch(() => [] as string[]);
     }
     const { servers, error } = await mcpCache.get(projectPath);
     // A project-scoped server the CLI list calls "pending approval" but that IS

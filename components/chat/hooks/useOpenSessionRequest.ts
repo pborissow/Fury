@@ -9,7 +9,8 @@ export interface OpenSessionRequest {
   display: string;
   /** Changes on every request, so re-opening the same session re-fires. */
   nonce: number;
-  /** A Search hit's message index to scroll to (`data-msg-index`). */
+  /** A Search hit's message index to scroll to: the parser index (the archive's
+   *  turn_index), which is the transcript's `seq` and its `data-msg-index`. */
   turnIndex?: number;
 }
 
@@ -24,8 +25,12 @@ export interface OpenSessionRequest {
 export function useOpenSessionRequest(
   request: OpenSessionRequest | null | undefined,
   openSession: (sessionId: string, project: string) => Promise<void> | void,
+  /** Load older pages until `seq` is loaded (paged transcripts: the hit may sit
+   *  several pages above the last one, which is all an open loads). */
+  ensureLoaded?: (seq: number) => Promise<void> | void,
 ) {
   const open = useEffectEvent((sessionId: string, project: string) => openSession(sessionId, project));
+  const ensure = useEffectEvent((seq: number) => ensureLoaded?.(seq));
 
   useEffect(() => {
     if (!request) return;
@@ -38,7 +43,7 @@ export function useOpenSessionRequest(
     // resolves (state → React commit), so poll briefly. Exact data-msg-index
     // first; else the nearest EARLIER bubble (intermediary assistant messages
     // collapse into their turn and lose their own index).
-    Promise.resolve(opened).then(() => {
+    Promise.resolve(opened).then(() => ensure(turnIndex)).then(() => {
       let tries = 0;
       const tryScroll = () => {
         let el = document.querySelector(`[data-msg-index="${turnIndex}"]`);

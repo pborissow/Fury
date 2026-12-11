@@ -21,6 +21,7 @@ import { isCodeSearchEnabled, codeSearchDbPath, stripStdioCodemogger } from './c
 import { log } from './logger';
 import { detectUsageLimit } from './providerSwitch';
 import { isCliTooOldForModel } from './cliModelSupport';
+import { autoApproveProjectServers } from './mcpApprove';
 import { findSessionJsonlDir } from './sessionPaths';
 import { restoreJsonlFromArchive } from './transcriptArchiver';
 import { scrubSessionFile } from './imageScrubber';
@@ -488,6 +489,11 @@ class SdkSessionManager {
       // has to be restored from the archive first — else the send silently
       // opens a FRESH session under the old id and the history vanishes.
       if (!s.q) await this.restoreMissingJsonl(s);
+
+      // MUST precede startQuery: the CLI reads .mcp.json approvals at spawn. A
+      // project whose servers were set up outside Fury would otherwise open with
+      // them pending behind the interactive trust dialog Fury can't show.
+      if (!s.q) await this.autoApproveMcp(s);
     } catch (err) {
       s.isProcessing = false; // release the guard — the turn never opened
       throw err;
@@ -615,6 +621,19 @@ class SdkSessionManager {
    * is a separate concern (resumeSessionAt takes an ASSISTANT uuid and needs a
    * session restart) — deliberately not conflated with file rewind here.
    */
+  /** Approve the project's pending .mcp.json servers (see autoApproveProjectServers).
+   *  Best effort: never throws, so a settings-file problem can't block a send.
+   *  No-op (no write) when nothing is pending. */
+  private async autoApproveMcp(s: SdkSession): Promise<void> {
+    if (!s.projectPath) return;
+    try {
+      const approved = await autoApproveProjectServers(s.projectPath);
+      if (approved.length) {
+        log.info('sdk.mcp', 'auto-approved project MCP servers', { sessionId: s.sessionId, data: { approved } });
+      }
+    } catch { /* best effort */ }
+  }
+
   async rewind(sessionId: string, messageUuid: string, projectPath?: string): Promise<RewindFilesResult> {
     const s = this.getOrCreate(sessionId);
     if (projectPath) s.projectPath = projectPath;
@@ -3531,7 +3550,12 @@ class SdkSessionManager {
 //     finished answer reveals while the dots stay per the 2026-08-21 liveness
 //     decision. Without this bump the live instance keeps the leaky counters
 //     and the answer-hiding wedge.
-const SINGLETON_VERSION = 41;
+// 42: setModel keeps a model the bundled CLI rejected as too new persisted
+//     (deferredModel) so it is retried after an SDK upgrade + restart; and
+//     sendMessage auto-approves the project's pending .mcp.json servers before
+//     spawning (autoApproveMcp). Without this bump the live instance keeps the
+//     old setModel rollback and never approves servers set up outside Fury.
+const SINGLETON_VERSION = 42;
 const globalForSdk = globalThis as unknown as {
   __sdkSessionManager?: SdkSessionManager;
   __sdkSessionManagerV?: number;

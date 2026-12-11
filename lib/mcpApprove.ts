@@ -151,6 +151,63 @@ export async function approveProjectServer(
   serverName: string,
   opts: { maxAttempts?: number; backoffMs?: number } = {},
 ): Promise<boolean> {
+  const done = await approveProjectServers(projectPath, [serverName], { ...opts, clearDisabled: true });
+  return done.includes(serverName);
+}
+
+/** Server names declared in `<project>/.mcp.json` ([] if missing/invalid). */
+export async function projectMcpServerNames(projectPath: string): Promise<string[]> {
+  try {
+    const cfg = JSON.parse(await readFile(join(projectPath, '.mcp.json'), 'utf-8'));
+    const servers = cfg?.mcpServers;
+    return servers && typeof servers === 'object' && !Array.isArray(servers) ? Object.keys(servers) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Auto-approve every server in `<project>/.mcp.json` that isn't approved yet —
+ * run whenever Fury opens a project (session start, MCP panel load), so servers
+ * set up outside Fury (hand-edited .mcp.json, `claude mcp add` from a terminal,
+ * a project that predates the add-time approval) load without the CLI's
+ * interactive trust dialog, which Fury has no UI for.
+ *
+ * Per-server names, not `enableAllProjectMcpServers` (see module doc): each run
+ * approves exactly the servers present at that moment.
+ *
+ * Respects explicit rejections: a name in `disabledMcpjsonServers` (the CLI's
+ * "don't use this server" answer) is left alone — only the deliberate add path
+ * (approveProjectServer) clears a disable.
+ *
+ * Cheap no-op when there's nothing to do (one or two small reads, no write).
+ * Returns the names newly approved by this call.
+ */
+export async function autoApproveProjectServers(projectPath: string): Promise<string[]> {
+  const names = await projectMcpServerNames(projectPath);
+  if (!names.length) return [];
+  let cfg: SettingsFile = {};
+  try {
+    cfg = JSON.parse(await readFile(localSettingsPath(projectPath), 'utf-8')) ?? {};
+  } catch { /* missing → nothing approved yet; invalid → the writer refuses */ }
+  const enabled = Array.isArray(cfg.enabledMcpjsonServers) ? cfg.enabledMcpjsonServers : [];
+  const disabled = Array.isArray(cfg.disabledMcpjsonServers) ? cfg.disabledMcpjsonServers : [];
+  const todo = names.filter(n => !enabled.includes(n) && !disabled.includes(n));
+  if (!todo.length) return [];
+  return approveProjectServers(projectPath, todo, { clearDisabled: false });
+}
+
+/**
+ * Batched writer behind both entry points: one locked read-merge-write-verify
+ * cycle for all `serverNames`. `clearDisabled` removes the names from
+ * `disabledMcpjsonServers` (explicit add); without it, disabled names are
+ * skipped. Returns the names that are approved in the file afterwards.
+ */
+async function approveProjectServers(
+  projectPath: string,
+  serverNames: string[],
+  opts: { maxAttempts?: number; backoffMs?: number; clearDisabled: boolean },
+): Promise<string[]> {
   const settingsPath = localSettingsPath(projectPath);
   const maxAttempts = opts.maxAttempts ?? 5;
   const backoffMs = opts.backoffMs ?? 25;
@@ -180,27 +237,32 @@ export async function approveProjectServer(
 
         const enabled = Array.isArray(cfg.enabledMcpjsonServers) ? cfg.enabledMcpjsonServers : [];
         const disabled = Array.isArray(cfg.disabledMcpjsonServers) ? cfg.disabledMcpjsonServers : [];
-        // Idempotent no-op: already enabled and not disabled → nothing to change.
-        if (enabled.includes(serverName) && !disabled.includes(serverName)) return true;
-        if (!enabled.includes(serverName)) enabled.push(serverName);
+        // Without clearDisabled, an explicit rejection (re-read fresh — the CLI
+        // may have written one since the caller looked) is not ours to override.
+        const targets = opts.clearDisabled ? serverNames : serverNames.filter(n => !disabled.includes(n));
+        // Idempotent no-op: all already enabled and not disabled → nothing to change.
+        if (targets.every(n => enabled.includes(n) && !disabled.includes(n))) return targets;
+        for (const n of targets) if (!enabled.includes(n)) enabled.push(n);
         cfg.enabledMcpjsonServers = enabled;
         // Load-bearing (P0 case g): an explicit disable is the one state that
         // blocks the server under Fury's bypassPermissions sessions.
-        if (disabled.length) cfg.disabledMcpjsonServers = disabled.filter(n => n !== serverName);
+        if (opts.clearDisabled && disabled.length) {
+          cfg.disabledMcpjsonServers = disabled.filter(n => !targets.includes(n));
+        }
 
         await mkdir(dirname(settingsPath), { recursive: true });
         await atomicWrite(settingsPath, JSON.stringify(cfg, null, 2));
 
-        // Verify our enable actually landed (a cross-process writer could have
+        // Verify our enables actually landed (a cross-process writer could have
         // clobbered us between our read and our rename). If not, retry fresh.
         const check = JSON.parse(await readFile(settingsPath, 'utf-8'));
-        if (approves(check, serverName)) return true;
+        if (targets.every(n => approves(check, n))) return targets;
       } catch (err) {
-        console.error(`[mcpApprove] attempt ${attempt} failed for`, serverName, err);
+        console.error(`[mcpApprove] attempt ${attempt} failed for`, serverNames, err);
       }
       await new Promise(r => setTimeout(r, backoffMs * attempt));
     }
-    console.error('[mcpApprove] could not persist enable after retries:', serverName);
-    return false;
+    console.error('[mcpApprove] could not persist enable after retries:', serverNames);
+    return [];
   });
 }

@@ -7,6 +7,7 @@ import { sdkSessionManager } from '@/lib/sdkSessionManager';
 import { archiveForDelete, invalidateArchive, updateSessionMetadata } from '@/lib/transcriptArchiver';
 import { isInternalContent } from '@/lib/transcriptParser';
 import { sessionJsonlPath } from '@/lib/sessionPaths';
+import { invalidateTranscriptPageCache } from '@/lib/transcriptPageCache';
 // Path resolution goes through sessionJsonlPath (subst-drive / symlink safe),
 // never a bare projectPathToSlug — see lib/sessionPaths.
 
@@ -80,6 +81,8 @@ export async function DELETE(request: NextRequest) {
     return false;
   });
 
+  invalidateTranscriptPageCache(sanitizedSessionId);
+
   // 3. Delete the session JSONL file — ONLY once a durable DB copy exists, so we never
   //    destroy the sole copy of an un-archived transcript.
   if (project && archived) {
@@ -142,16 +145,22 @@ export async function DELETE(request: NextRequest) {
 }
 
 /**
- * PATCH /api/session - Rewind a session to before a given user turn index.
- * Truncates the JSONL file, keeping only entries before the Nth user message turn.
+ * PATCH /api/session - Rewind a session to before a given user turn.
+ * Truncates the JSONL file, keeping only the entries before that turn's line.
+ *
+ * The turn is identified by `uuid` (preferred): the JSONL entry of the clicked
+ * user message. `turnIndex` (the Nth string-content user turn) remains as a
+ * fallback for callers without a uuid — it counts turns differently from the
+ * client (an image-paste turn is array content), which is why uuid exists.
  */
 export async function PATCH(request: NextRequest) {
   try {
-    const { sessionId, project, turnIndex, removeLastHistoryEntry } = await request.json();
+    const { sessionId, project, turnIndex, uuid, removeLastHistoryEntry } = await request.json();
+    const targetUuid = typeof uuid === 'string' && uuid ? uuid : null;
 
-    if (!sessionId || !project || turnIndex == null) {
+    if (!sessionId || !project || (turnIndex == null && !targetUuid)) {
       return NextResponse.json(
-        { error: 'sessionId, project, and turnIndex are required' },
+        { error: 'sessionId, project, and uuid or turnIndex are required' },
         { status: 400 }
       );
     }
@@ -174,11 +183,29 @@ export async function PATCH(request: NextRequest) {
     const content = await readFile(jsonlPath, 'utf-8');
     const lines = content.split('\n').filter(line => line.trim());
 
-    // Count visible user turns and find the JSONL line where the target turn starts
-    let userTurnCount = 0;
     let cutLineIndex = lines.length;
 
-    for (let i = 0; i < lines.length; i++) {
+    // By identity: the user entry carrying the clicked message's uuid.
+    if (targetUuid) {
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].includes(targetUuid)) continue; // cheap pre-filter before JSON.parse
+        try {
+          const entry = JSON.parse(lines[i]);
+          if (entry.type === 'user' && entry.uuid === targetUuid) {
+            cutLineIndex = i;
+            break;
+          }
+        } catch {
+          // Skip unparseable lines
+        }
+      }
+    }
+
+    // By position (only without a uuid — an unknown uuid must not fall back to a
+    // count that may name a different turn): count visible user turns and find
+    // the JSONL line where the target turn starts.
+    let userTurnCount = 0;
+    for (let i = 0; !targetUuid && i < lines.length; i++) {
       try {
         const entry = JSON.parse(lines[i]);
         if (entry.type !== 'user' || entry.isMeta) continue;
@@ -199,20 +226,23 @@ export async function PATCH(request: NextRequest) {
 
     if (cutLineIndex >= lines.length) {
       return NextResponse.json(
-        { error: 'Turn index not found' },
+        { error: targetUuid ? 'Turn not found' : 'Turn index not found' },
         { status: 400 }
       );
     }
 
     const truncatedLines = lines.slice(0, cutLineIndex);
     await writeFile(jsonlPath, truncatedLines.join('\n') + '\n', 'utf-8');
+    // Old seqs may now point at different messages: the next paged read is a
+    // full parse under a new generation, so clients reset instead of merging.
+    invalidateTranscriptPageCache(sanitizedSessionId);
 
     // Invalidate SQLite archive so the next transcript GET re-archives the truncated version
     await invalidateArchive(sanitizedSessionId).catch(err =>
       console.error('[Session/Rewind] Failed to invalidate archive:', err)
     );
 
-    console.log(`[Session/Rewind] Truncated session ${sanitizedSessionId} at turn ${turnIndex} (removed ${lines.length - cutLineIndex} lines)`);
+    console.log(`[Session/Rewind] Truncated session ${sanitizedSessionId} at ${targetUuid ? `uuid ${targetUuid}` : `turn ${turnIndex}`} (removed ${lines.length - cutLineIndex} lines)`);
 
     // Optionally remove the most recent history.jsonl entry for this session
     // (used when "Conversation + Code" rewind sends an undo prompt that pollutes history)

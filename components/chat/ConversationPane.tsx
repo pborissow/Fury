@@ -1,8 +1,8 @@
 'use client';
 
-import { forwardRef, type ComponentProps, type ReactNode, type Ref } from 'react';
+import { forwardRef, useCallback, useEffect, useState, type ComponentProps, type ReactNode, type Ref } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
-import { AlertTriangle, Plus } from 'lucide-react';
+import { AlertTriangle, ArrowDown, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import TranscriptRenderer from '@/components/TranscriptRenderer';
 
@@ -16,6 +16,30 @@ export interface ConversationActivity {
   envelopeCount: number;
   /** Click on the dots bubble: open the envelope modal, or show the Stream view. */
   onOpen: () => void;
+}
+
+/** Bottom-up pagination + scroll state (docs/ticket-chat-transcript-pagination.md §4.4–4.5). */
+export interface ConversationPaging {
+  /** Older pages exist above what is loaded. */
+  hasMore: boolean;
+  /** An older page is being fetched. */
+  loadingOlder: boolean;
+  /** The last older-page load failed: auto-loading is paused until Retry. */
+  olderError: boolean;
+  /** Retry a failed older-page load. */
+  onRetryOlder: () => void;
+  /** A paged transcript is loaded (the "Start of conversation" marker needs one). */
+  loaded: boolean;
+  /** Fetch the next older page (guarded against concurrent calls by the owner). */
+  onLoadOlder: () => void;
+  /** Receive the transcript scroller and its content wrapper (stable setters,
+   *  used as callback refs). */
+  onScrollerEl: (el: HTMLDivElement | null) => void;
+  onContentEl: (el: HTMLDivElement | null) => void;
+  /** New content arrived while the user was scrolled up. */
+  showNewMessages: boolean;
+  /** Scroll to the bottom and re-pin. */
+  onJumpToBottom: () => void;
 }
 
 interface ConversationPaneProps {
@@ -34,6 +58,7 @@ interface ConversationPaneProps {
   /** Only the user's prompts survived (reconstructed from history). */
   partial: boolean;
   transcript: ComponentProps<typeof TranscriptRenderer>;
+  paging: ConversationPaging;
   activity: ConversationActivity;
   sessionError: string | null;
   transcriptEndRef: Ref<HTMLDivElement>;
@@ -52,11 +77,47 @@ interface ConversationPaneProps {
  */
 const ConversationPane = forwardRef<HTMLDivElement, ConversationPaneProps>(function ConversationPane({
   hasSession, onCreateSession, stuck, onKillStuck,
-  loading, empty, unavailable, partial, transcript, activity, sessionError, transcriptEndRef,
+  loading, empty, unavailable, partial, transcript, paging, activity, sessionError, transcriptEndRef,
   composer, splitComposer, verticalLayout, onVerticalLayoutChange,
 }, ref) {
+  // The scroller is also the IntersectionObserver root for the top sentinel.
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  const [sentinel, setSentinel] = useState<HTMLDivElement | null>(null);
+  const {
+    onScrollerEl, onContentEl, hasMore, loadingOlder, olderError, loaded, onLoadOlder, onRetryOlder,
+    showNewMessages, onJumpToBottom,
+  } = paging;
+  const attachScroller = useCallback((el: HTMLDivElement | null) => {
+    setScroller(el);
+    onScrollerEl(el);
+  }, [onScrollerEl]);
+
+  // Load older pages whenever the top sentinel comes within one screen of
+  // view (§4.4). Covers scrolling up, a first page that doesn't fill the
+  // screen, a window resized taller, and a page mostly hidden by the envelope
+  // projection. The observer is rebuilt after every page (it is torn down
+  // while one loads), so a sentinel STILL in range once a page lands fires
+  // again on the new observer's initial notification. Not after a failure:
+  // nothing on screen changed, so it would fire again at once, in a loop — the
+  // row offers Retry instead.
+  useEffect(() => {
+    if (!scroller || !sentinel || !hasMore || loadingOlder || olderError || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some(e => e.isIntersecting)) onLoadOlder();
+    }, { root: scroller, rootMargin: '100% 0px 0px 0px' });
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [scroller, sentinel, hasMore, loadingOlder, olderError, onLoadOlder]);
+
   const transcriptArea = (
-    <div className="h-full overflow-y-auto p-4 space-y-4">
+    <div className="relative h-full">
+    <div
+      ref={attachScroller}
+      data-testid="transcript-scroller"
+      // overflow-anchor: none — prepend anchoring is done by hand (§4.5); the
+      // browser's own anchoring would apply a second adjustment.
+      className="h-full overflow-y-auto p-4 [overflow-anchor:none]"
+    >
       {loading ? (
         <div className="flex items-center justify-center h-full text-muted-foreground">
           <div className="flex items-center gap-2">
@@ -66,7 +127,7 @@ const ConversationPane = forwardRef<HTMLDivElement, ConversationPaneProps>(funct
             <span className="ml-2">Loading transcript...</span>
           </div>
         </div>
-      ) : empty ? (
+      ) : empty && !hasMore ? (
         <div className="text-center text-muted-foreground mt-8 space-y-2">
           {unavailable ? (
             <>
@@ -78,7 +139,32 @@ const ConversationPane = forwardRef<HTMLDivElement, ConversationPaneProps>(funct
           )}
         </div>
       ) : (
-        <>
+        <div ref={onContentEl} className="space-y-4">
+          {hasMore ? (
+            // Fixed height whether or not the loading text shows (and the same
+            // as the start marker): the row must not shift the content below it
+            // — overflow-anchor is off, so nothing would compensate.
+            <div
+              ref={setSentinel}
+              data-testid="transcript-load-older"
+              className="flex h-5 items-center justify-center text-xs text-muted-foreground"
+            >
+              {loadingOlder ? (
+                <span>Loading earlier messages…</span>
+              ) : olderError ? (
+                <span>
+                  Couldn&apos;t load earlier messages.{' '}
+                  <button type="button" onClick={onRetryOlder} className="underline underline-offset-2 hover:text-foreground cursor-pointer">
+                    Retry
+                  </button>
+                </span>
+              ) : null}
+            </div>
+          ) : loaded && !empty ? (
+            <div data-testid="transcript-start" className="flex h-5 items-center justify-center text-[10px] uppercase tracking-wider text-muted-foreground/60">
+              Start of conversation
+            </div>
+          ) : null}
           {partial && (
             <div className="rounded-md border border-yellow-600/50 bg-yellow-950/30 px-4 py-3 text-sm text-yellow-200 mb-4">
               <p className="font-medium">Partial transcript</p>
@@ -163,8 +249,20 @@ const ConversationPane = forwardRef<HTMLDivElement, ConversationPaneProps>(funct
               main chat panel — they read as a chat message about the user's
               work. The MCP side view is the home for server status. */}
           <div ref={transcriptEndRef} />
-        </>
+        </div>
       )}
+    </div>
+    {showNewMessages && !loading && (
+      <button
+        type="button"
+        data-testid="new-messages-pill"
+        onClick={onJumpToBottom}
+        className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-border bg-elevated px-3 py-1 text-xs text-foreground shadow-md hover:border-ring transition-colors"
+      >
+        <ArrowDown className="h-3.5 w-3.5" />
+        New messages
+      </button>
+    )}
     </div>
   );
 

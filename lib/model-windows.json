@@ -22,9 +22,9 @@
     },
     "claude-haiku-4-5": {
       "base": 200000,
-      "ceiling": 200000,
+      "ceiling": 1000000,
       "source": "probe",
-      "at": "2026-08-07"
+      "at": "2026-12-11"
     },
     "claude-opus-4-5": {
       "base": 200000,
