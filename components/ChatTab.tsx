@@ -24,6 +24,7 @@ import ChatSidePane, { type ChatSideView } from '@/components/chat/ChatSidePane'
 import ChatDialogs, { type ContextMenuState, type RewindRequest, type SessionRef } from '@/components/chat/ChatDialogs';
 import { lastClaudeBubble } from '@/lib/transcriptTurns';
 import type { TranscriptMsg } from '@/lib/types';
+import type { SessionListPrefs } from '@/components/sessions/useSessionListView';
 
 interface ChatTabProps {
   chatHorizontalLayout: number[];
@@ -46,6 +47,9 @@ interface ChatTabProps {
   /** What the phone header shows for the Chat tab: the viewed session's title,
    *  and whether Conversation has news (a turn finished while off screen). */
   onMobileStatus?: (status: MobileChatStatus) => void;
+  /** Restored session-list view + collapse overrides, and where to persist them. */
+  sessionListPrefs?: Partial<SessionListPrefs>;
+  onSessionListPrefsChange?: (prefs: Partial<SessionListPrefs>) => void;
 }
 
 export interface MobileChatStatus {
@@ -65,6 +69,8 @@ export default function ChatTab({
   mobilePane = 'sessions',
   onMobilePaneChange,
   onMobileStatus,
+  sessionListPrefs,
+  onSessionListPrefsChange,
 }: ChatTabProps) {
   // Which session is on screen (+ its project), and a ref for async guards.
   const viewed = useViewedSession();
@@ -343,6 +349,13 @@ export default function ChatTab({
       isLoadingMoreHistory={isLoadingMoreHistory}
       onLoadMoreHistory={loadMoreHistory}
       reveal={openSessionRequest ? { sessionId: openSessionRequest.sessionId, nonce: openSessionRequest.nonce } : null}
+      scrollToTopRequest={sessionHistory.scrollToTopRequest}
+      isActive={isActive}
+      historyTotal={sessionHistory.historyTotal}
+      ensureAllLoaded={sessionHistory.ensureAllLoaded}
+      isLoadingAll={sessionHistory.isLoadingAll}
+      listPrefs={sessionListPrefs}
+      onListPrefsChange={onSessionListPrefsChange}
       onSelectSession={(sessionId, project) => {
         showPane('conversation');
         // Already on screen (loaded, or its open in progress): nothing to load.
@@ -361,6 +374,7 @@ export default function ChatTab({
         setContextMenu({
           x: e.clientX, y: e.clientY,
           sessionId: entry.sessionId!, project: entry.project, display: entry.display, isLive: entry.isLive,
+          label: entry.metadata?.label || '',
         });
       }}
     />
@@ -537,7 +551,12 @@ export default function ChatTab({
             : '',
           ...ask.handlers,
         }}
-        contextMenu={{ state: contextMenu, onArchive: setArchiveConfirm, onClose: () => setContextMenu(null) }}
+        contextMenu={{
+          state: contextMenu,
+          onArchive: setArchiveConfirm,
+          onEditLabel: (sessionId, currentLabel) => setLabelEdit({ sessionId, currentLabel }),
+          onClose: () => setContextMenu(null),
+        }}
         kill={{
           open: showKillConfirm,
           onOpenChange: setShowKillConfirm,

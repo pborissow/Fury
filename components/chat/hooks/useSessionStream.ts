@@ -120,7 +120,7 @@ export interface SessionStreamOptions {
   drafts: SessionDrafts;
   tts: ReturnType<typeof useTts>;
   setCurrentModel: (model: string | null) => void;
-  history: Pick<ReturnType<typeof useSessionHistory>, 'history' | 'setHistory' | 'setLiveSessionIds' | 'liveSessionIds'>;
+  history: Pick<ReturnType<typeof useSessionHistory>, 'history' | 'setHistory' | 'setLiveSessionIds' | 'liveSessionIds' | 'promoteSession'>;
   ask: Pick<ReturnType<typeof useAskUserQuestion>, 'applyFromBuffer' | 'park' | 'openCli' | 'clear'>;
   limits: Pick<ReturnType<typeof useLimitHandling>, 'raise' | 'lastSendRef'>;
 }
@@ -141,7 +141,7 @@ export interface SessionStreamOptions {
  */
 export function useSessionStream({
   viewed, isActive, sdkSessionsEnabled, chatEditorRef, attachments, drafts, tts, setCurrentModel,
-  history: { history, setHistory, setLiveSessionIds, liveSessionIds }, ask, limits,
+  history: { setLiveSessionIds, liveSessionIds, promoteSession }, ask, limits,
 }: SessionStreamOptions) {
   const { id: viewingTranscriptId, project: historyTranscriptProject, activeSessionRef } = viewed;
   // The callbacks this hook's effects use from the other domains. All are
@@ -1784,18 +1784,18 @@ export function useSessionStream({
     drafts.discard(mySessionId);
     setPendingNewSessions(prev => prev.filter(p => p.sessionId !== mySessionId));
 
-    // If this session isn't in the history sidebar yet, add it optimistically
-    if (!history.some(h => h.sessionId === mySessionId)) {
-      setHistory(prev => [{
-        display: userMessage
-          ? (userMessage.length > 200 ? userMessage.substring(0, 200) + '...' : userMessage)
-          : `📎 ${imagesToSend.length} image${imagesToSend.length === 1 ? '' : 's'}`,
-        timestamp: Date.now(),
-        project: myProject || '',
-        sessionId: mySessionId,
-        messageCount: 1,
-      }, ...prev]);
-    }
+    // Move this session to the top of the sidebar now (adding it if it's new),
+    // and scroll the list up to it — the server's refresh only confirms the
+    // order a second later, by which time the row would move off-screen.
+    promoteSession(mySessionId, {
+      display: userMessage
+        ? (userMessage.length > 200 ? userMessage.substring(0, 200) + '...' : userMessage)
+        : `📎 ${imagesToSend.length} image${imagesToSend.length === 1 ? '' : 's'}`,
+      timestamp: Date.now(),
+      project: myProject || '',
+      sessionId: mySessionId,
+      messageCount: 1,
+    });
 
     // Optimistically mark this session as live so the badge renders immediately
     setLiveSessionIds(prev => {

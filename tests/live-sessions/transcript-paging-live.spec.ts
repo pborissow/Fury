@@ -33,7 +33,7 @@ import {
 } from './drive-helpers';
 import {
   anchorRow, claudeBubblesAfter, composerEditor, dots, openSession, pill, rowOffset, scrollState,
-  scrollToStart, scrollUp, scroller, sendFromComposer, traceTranscript,
+  scrollToStart, scrollUp, scroller, sendFromComposer, traceTranscript, isolateUiState,
 } from './chat-ui';
 import { envelopeHiddenMessages } from '../../lib/transcriptStrip';
 
@@ -76,6 +76,9 @@ const lastChip = (page: Page) => scroller(page).evaluate((el) => {
   const chip = last && [...last.querySelectorAll('span')].find(s => /intermediary/.test(s.textContent || ''));
   return chip?.textContent?.trim() ?? '';
 });
+
+// App defaults (Cards view), whatever the user's own saved layout is.
+test.beforeEach(async ({ page }) => { await isolateUiState(page); });
 
 test.beforeAll(async () => {
   test.setTimeout(10 * 60 * 1000);

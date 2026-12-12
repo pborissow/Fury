@@ -17,7 +17,7 @@ type AskDialogProps = ComponentProps<typeof AskUserQuestionDialog>;
 export interface SessionRef {
   sessionId: string; project: string; display: string; isLive: boolean;
 }
-export type ContextMenuState = SessionRef & { x: number; y: number };
+export type ContextMenuState = SessionRef & { x: number; y: number; label?: string };
 export interface RewindRequest {
   turnIndex: number; userMessage: string; fullMessage: string; timestamp: string; uuid?: string;
   /** The clicked user message's absolute index (paged transcripts). */
@@ -62,7 +62,12 @@ export interface ChatDialogsProps {
     onSkip: () => void;
     onSkipStructured: () => void;
   };
-  contextMenu: { state: ContextMenuState | null; onArchive: (s: SessionRef) => void; onClose: () => void };
+  contextMenu: {
+    state: ContextMenuState | null;
+    onArchive: (s: SessionRef) => void;
+    onEditLabel: (sessionId: string, currentLabel: string) => void;
+    onClose: () => void;
+  };
   kill: { open: boolean; onOpenChange: (open: boolean) => void; reason: string | undefined; onConfirm: () => void };
   takeover: TakeoverRequest | null;
   rewind: { request: RewindRequest | null; onCancel: () => void; onConfirm: (mode: 'conversation' | 'both') => void };
@@ -142,6 +147,7 @@ export default function ChatDialogs({
         <SessionContextMenu
           {...contextMenu.state}
           onArchive={contextMenu.onArchive}
+          onEditLabel={contextMenu.onEditLabel}
           onClose={contextMenu.onClose}
         />
       )}

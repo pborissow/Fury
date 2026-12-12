@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Leaf } from 'lucide-react';
 import { FRESHNESS_TTL_MS, computeFreshnessView } from '@/lib/freshness';
 
@@ -24,9 +24,12 @@ const TICK_MS = 15 * 1000;
 export default function FreshnessLeaf({
   lastActiveAt,
   live = false,
+  fallback = null,
 }: {
   lastActiveAt: number;
   live?: boolean;
+  /** Rendered instead when the cache isn't fresh (default: nothing). */
+  fallback?: ReactNode;
 }) {
   // null until mounted so the first client render matches SSR (Date.now()
   // differs between the two) — same guard pattern as HistoryTimestamp.
@@ -45,10 +48,10 @@ export default function FreshnessLeaf({
     return () => clearInterval(id);
   }, [lastActiveAt, live]);
 
-  if (now === null) return null;
+  if (now === null) return <>{fallback}</>;
 
   const view = computeFreshnessView(now, lastActiveAt, live);
-  if (!view) return null;
+  if (!view) return <>{fallback}</>;
 
   return (
     <span title={view.title} className="flex items-center shrink-0">

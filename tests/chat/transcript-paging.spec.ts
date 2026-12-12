@@ -11,6 +11,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { pickPageStart, snapToTurnStart, turnsBefore } from '../../lib/transcriptPaging';
 import type { TranscriptMsg } from '../../lib/types';
+import { isolateUiState } from '../live-sessions/chat-ui';
 
 test.use({ headless: true, viewport: { width: 1400, height: 900 } });
 
@@ -59,6 +60,8 @@ async function installBackend(page: Page, sessions: FakeSession[], opts: { image
   const json = (route: Route, body: unknown, status = 200) =>
     route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
+  // App defaults (Cards view), whatever the user's own saved layout is.
+  await isolateUiState(page);
   await page.route('**/api/history**', route => json(route, {
     entries: sessions.map((s, i) => ({
       display: s.label, timestamp: now - i * 60_000, project: PROJECT, sessionId: s.id,

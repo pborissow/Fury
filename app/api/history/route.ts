@@ -4,6 +4,7 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { loadArchivedSessions, loadArchivedSessionIds } from '@/lib/transcriptArchiver';
 import { isInternalProject } from '@/lib/furyHome';
+import { withProjectKeys } from '@/lib/projectIdentity';
 
 export const runtime = 'nodejs';
 
@@ -208,7 +209,9 @@ export async function GET(req: NextRequest) {
         if (idx >= start) effectiveLimit = Math.max(limit, idx - start + 3);
       }
 
-      const entries = allEntriesFlat.slice(start, start + effectiveLimit);
+      // Each entry carries its project's identity (links resolved), so the
+      // session list groups a junction/symlink and its target as one project.
+      const entries = await withProjectKeys(allEntriesFlat.slice(start, start + effectiveLimit));
       const last = entries[entries.length - 1];
       const nextCursor = last ? `${last.timestamp}:${last.cursorId}` : null;
       const hasMore = start + entries.length < total;

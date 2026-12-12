@@ -33,6 +33,12 @@ interface UIState {
   searchIncludeArchived: boolean | null;
   searchRole: 'all' | 'user' | 'assistant' | null;
   searchSort: 'relevance' | 'recent' | null;
+  // Chat session list (docs/ticket-session-list-toolbar.md §5): the view, and
+  // the user's per-project collapse overrides in the grouped view (keyed by
+  // normalized project path; only overrides, pruned to projects still listed).
+  // The filter query is deliberately NOT persisted.
+  sessionListView: 'cards' | 'compact' | 'grouped' | null;
+  sessionListCollapsed: Record<string, boolean> | null;
   lastUpdated: number;
 }
 
@@ -136,6 +142,9 @@ class UIStatePersistence {
         searchIncludeArchived: state.searchIncludeArchived ?? existingState?.searchIncludeArchived ?? null,
         searchRole: state.searchRole ?? existingState?.searchRole ?? null,
         searchSort: state.searchSort ?? existingState?.searchSort ?? null,
+        sessionListView: state.sessionListView ?? existingState?.sessionListView ?? null,
+        // An empty object is a real value (every override removed) and replaces.
+        sessionListCollapsed: state.sessionListCollapsed ?? existingState?.sessionListCollapsed ?? null,
         lastUpdated: Date.now(),
       };
 

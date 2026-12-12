@@ -133,3 +133,23 @@ export function traceTranscript(page: Page): string[] {
   });
   return log;
 }
+
+/**
+ * Serve /api/ui-state from memory for this page: the app starts on its
+ * defaults (Cards view, no collapsed groups) whatever the user's own saved
+ * layout is, and nothing the test changes is written to the real file.
+ */
+export async function isolateUiState(page: Page, initial: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const state: Record<string, unknown> = { ...initial };
+  await page.route('**/api/ui-state', route => {
+    if (route.request().method() === 'POST') {
+      Object.assign(state, route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true}' });
+    }
+    return route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ state: Object.keys(state).length ? state : null }),
+    });
+  });
+  return state;
+}

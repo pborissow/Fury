@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { subscribeAppEvents } from '@/lib/appEventStream';
 import type { HistoryEntry } from '@/lib/types';
+import { applyPromotions, moveToTop } from '@/lib/historyOrder';
 
 const HISTORY_PAGE_SIZE = 25;
 
@@ -28,12 +29,31 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
   const [historyHasMore, setHistoryHasMore] = useState(false);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState(false);
   const historyLengthRef = useRef(0);
+  /** The server's total session count, from the last response (0 = unknown yet). */
+  const historyTotalRef = useRef(0);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  /** An ensureAllLoaded() request is in flight. */
+  const [isLoadingAll, setIsLoadingAll] = useState(false);
+  const loadAllRef = useRef<Promise<void> | null>(null);
+  /** Something needs the whole list (the filter, the grouped view): every
+   *  later refresh asks for all of it, not just the loaded depth. */
+  const wantAllRef = useRef(false);
+  /** Refresh (non-append) request order: an older response must not replace a
+   *  newer one — e.g. the mount's first page landing after the full list. */
+  const refreshSeqRef = useRef(0);
+  const appliedRefreshRef = useRef(0);
   /** Server-issued cursor for the last history entry we hold (see fetchHistory). */
   const historyCursorRef = useRef<string | null>(null);
   const [liveSessionIds, setLiveSessionIds] = useState<Set<string>>(new Set());
   /** Live-session ids as of the LAST global SSE event / baseline fetch; a turn
    *  finished = an id leaving this set. */
   const prevLiveIdsRef = useRef<Set<string>>(new Set());
+  // Sessions moved to the top on send, until the server's order catches up
+  // (its history.jsonl append is fire-and-forget, so a refresh racing the send
+  // could still carry the old timestamp): sessionId → moved-at epoch ms.
+  const promotedRef = useRef<Map<string, number>>(new Map());
+  // Bumped on every promotion: the sidebar scrolls its list to the top.
+  const [scrollToTopRequest, setScrollToTopRequest] = useState(0);
 
   // The SSE effect binds once per activation; read the caller's latest callbacks.
   const optionsRef = useRef(options);
@@ -46,7 +66,7 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
   // chatting. To avoid collapsing previously-loaded pages back to the first 25,
   // ask the API for at least as many entries as we already display.
   // Stable: reads only refs and setters.
-  const fetchHistory = useCallback(async (opts?: { append?: boolean; untilSessionId?: string }) => {
+  const fetchHistory = useCallback(async (opts?: { append?: boolean; untilSessionId?: string; limit?: number }) => {
     const append = opts?.append === true;
 
     // Append pages by CURSOR, never by offset. The list mutates under us while
@@ -59,9 +79,11 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
     // A refresh re-requests everything currently on screen so a deep scroll
     // position survives it. The server applies no upper bound, so this can't
     // come back short and truncate the list.
+    const wantAll = wantAllRef.current ? (historyTotalRef.current || 100_000) : 0;
     const limit = append
       ? HISTORY_PAGE_SIZE
-      : Math.max(HISTORY_PAGE_SIZE, historyLengthRef.current);
+      : Math.max(HISTORY_PAGE_SIZE, historyLengthRef.current, opts?.limit ?? 0, wantAll);
+    const refreshSeq = append ? 0 : ++refreshSeqRef.current;
     // `until` extends a (non-append) refresh far enough to include the named
     // session — the deep-link reveal. The server only grows the window when
     // the session sits beyond `limit`, so when it's already loaded this is an
@@ -90,12 +112,21 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
             historyLengthRef.current = merged.length;
             return merged;
           });
+        } else if (refreshSeq < appliedRefreshRef.current) {
+          return; // superseded by a newer refresh already on screen
         } else {
-          setHistory(incoming);
-          historyLengthRef.current = incoming.length;
+          appliedRefreshRef.current = refreshSeq;
+          // Re-apply a recent send's move-to-top if this response predates it.
+          const list = applyPromotions(incoming, promotedRef.current, Date.now());
+          setHistory(list);
+          historyLengthRef.current = list.length;
         }
         // Track the server's cursor for the last entry it returned. On a
         // refresh this re-anchors to the end of the refreshed window.
+        if (typeof data.total === 'number') {
+          historyTotalRef.current = data.total;
+          setHistoryTotal(data.total);
+        }
         if (data.nextCursor) historyCursorRef.current = data.nextCursor;
         else if (!append) historyCursorRef.current = null;
         setHistoryHasMore(!!data.hasMore);
@@ -117,6 +148,27 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
    *  depth, which never shrinks the list (see fetchHistory). */
   const ensureSessionLoaded = useCallback((sessionId: string) => {
     return fetchHistory({ untilSessionId: sessionId });
+  }, [fetchHistory]);
+
+  /**
+   * Load the WHOLE list (docs/ticket-session-list-toolbar.md §4): the session
+   * filter and the grouped view work on every session, not just the loaded
+   * pages. One refresh with limit = total; a no-op once everything is loaded.
+   * Later refreshes re-request max(25, loaded) entries, so it stays full.
+   */
+  const ensureAllLoaded = useCallback((): Promise<void> => {
+    wantAllRef.current = true;
+    if (loadAllRef.current) return loadAllRef.current;
+    const total = historyTotalRef.current;
+    if (total > 0 && historyLengthRef.current >= total) return Promise.resolve();
+    setIsLoadingAll(true);
+    // Total unknown (the first page hasn't landed): ask for "everything".
+    const p = fetchHistory({ limit: total > 0 ? total : 100_000 }).finally(() => {
+      loadAllRef.current = null;
+      setIsLoadingAll(false);
+    });
+    loadAllRef.current = p;
+    return p;
   }, [fetchHistory]);
 
   // Fetch history on mount
@@ -181,6 +233,19 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
     });
   }, [isActive, fetchHistory]);
 
+  /**
+   * A prompt was just sent in `sessionId`: move it to the top of the list now
+   * (adding `fallback` if it isn't listed yet, i.e. a brand-new session) and
+   * ask the sidebar to scroll up to it. The server's refresh a moment later
+   * confirms the order instead of producing it.
+   */
+  const promoteSession = useCallback((sessionId: string, fallback: HistoryEntry) => {
+    const at = Date.now();
+    promotedRef.current.set(sessionId, at);
+    setHistory(prev => moveToTop(prev, sessionId, at, { ...fallback, timestamp: at }));
+    setScrollToTopRequest(n => n + 1);
+  }, []);
+
   return {
     history,
     /** Direct updates: optimistic add on send, label edits. */
@@ -194,5 +259,12 @@ export function useSessionHistory(isActive: boolean, options: SessionHistoryOpti
     liveSessionIds,
     /** Optimistic add on send / removal on a rolled-back send. */
     setLiveSessionIds,
+    promoteSession,
+    /** Changes when the list should scroll to its top (a send promoted a session). */
+    scrollToTopRequest,
+    /** The server's total session count (0 until the first response). */
+    historyTotal,
+    ensureAllLoaded,
+    isLoadingAll,
   };
 }

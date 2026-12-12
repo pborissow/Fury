@@ -69,6 +69,10 @@ export interface HistoryEntry {
   display: string;
   timestamp: number;
   project: string;
+  /** The project's identity (server-resolved: links followed, case-folded on
+   *  case-insensitive file systems), so a junction / symlink and its target
+   *  group as one project. Absent on optimistic entries. */
+  projectKey?: string;
   sessionId?: string;
   messageCount?: number;
   metadata?: SessionMetadata;

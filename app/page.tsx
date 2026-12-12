@@ -10,6 +10,7 @@ import { useIsMobileSsr, useIsPwa } from '@/lib/useIsMobile';
 import CanvasTab from '@/components/CanvasTab';
 import StatsTab, { type StatsPrefs } from '@/components/StatsTab';
 import SearchTab, { type SearchPrefs } from '@/components/search/SearchTab';
+import type { SessionListPrefs } from '@/components/sessions/useSessionListView';
 import { EllipsisVertical, CircleUserRound, LogOut } from 'lucide-react';
 import Dialog from '@/components/Dialog';
 import SettingsPanel, { type ServiceSettings } from '@/components/SettingsPanel';
@@ -246,6 +247,10 @@ export default function Home() {
   // layoutsLoaded flips, read once on SearchTab's first mount).
   const [searchPrefs, setSearchPrefs] = useState<Partial<SearchPrefs>>();
 
+  // Restored session-list prefs (view + grouped-view collapse overrides) — same
+  // contract: populated before layoutsLoaded flips, read on ChatTab's mount.
+  const [sessionListPrefs, setSessionListPrefs] = useState<Partial<SessionListPrefs>>();
+
   // Load UI state on mount
   useEffect(() => {
     const loadUIState = async () => {
@@ -272,6 +277,10 @@ export default function Home() {
               sortKey: state.statsSortKey ?? undefined,
               sortDir: state.statsSortDir ?? undefined,
               onlyFlagged: state.statsOnlyFlagged ?? undefined,
+            });
+            setSessionListPrefs({
+              view: state.sessionListView ?? undefined,
+              collapsed: state.sessionListCollapsed ?? undefined,
             });
             setSearchPrefs({
               query: state.searchQuery ?? undefined,
@@ -338,6 +347,18 @@ export default function Home() {
         searchSort: p.sort,
       }),
     }).catch(error => console.error('[App] Failed to save search prefs:', error));
+  }, []);
+
+  // Persist session-list prefs on change (discrete clicks — no debounce).
+  const persistSessionListPrefs = useCallback((p: Partial<SessionListPrefs>) => {
+    fetch('/api/ui-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(p.view !== undefined ? { sessionListView: p.view } : {}),
+        ...(p.collapsed !== undefined ? { sessionListCollapsed: p.collapsed } : {}),
+      }),
+    }).catch(error => console.error('[App] Failed to save session list prefs:', error));
   }, []);
 
   // Debounced save for panel layout changes
@@ -542,6 +563,8 @@ export default function Home() {
                 mobilePane={mobilePane}
                 onMobilePaneChange={setMobilePane}
                 onMobileStatus={setMobileChatStatus}
+                sessionListPrefs={sessionListPrefs}
+                onSessionListPrefsChange={persistSessionListPrefs}
               />
             </div>
           )}
